@@ -8,3 +8,4 @@ last_result.txt
 *.tmp
 *.bak
 .vs/
+.DS_Store

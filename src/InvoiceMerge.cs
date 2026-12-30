@@ -7,6 +7,7 @@
 //            InvoiceMerge.exe <发票类型> <PDF路径...>
 //              发票类型：0 / 专用发票 / 专票  → 专票模式（每张票上下复制两份，一票一页）
 //                        1 / 普通发票 / 普票  → 普票模式（两两配对，上=票1 下=票2；奇数尾张下半留白）
+//            每页自动裁掉四周白边（A4 上半页的电子票也能铺满半页），空白页自动跳过
 //            InvoiceMerge.exe --version   版本戳（打印到控制台）
 //            InvoiceMerge.exe --where     自身路径与 iTextSharp 加载来源（打印到控制台）
 //
@@ -26,10 +27,11 @@ using System.Text;
 using System.Windows.Forms;
 using iText = iTextSharp.text;             // 用别名避免与 System.Drawing.Font 等类型冲突
 using iTextSharp.text.pdf;
+using iParsing = iTextSharp.text.pdf.parser;   // 别名避免 Path 与 System.IO.Path 冲突
 
 static class Program
 {
-    const string Ver = "v15";
+    const string Ver = "v16";
 
     [STAThread]
     static int Main(string[] args)
@@ -1143,6 +1145,183 @@ static class Program
         catch { }
     }
 
+    // ===== 源 PDF 单页：记录裁掉白边后的内容外接框（导入模板坐标系） =====
+    internal class SrcPage
+    {
+        public PdfReader Reader;
+        public int PageNo;
+        public bool Crop;
+        public float X0, Y0, X1, Y1;
+    }
+
+    // 扫描页面内容流，累计所有可见绘制（路径 / 图片 / 文字）的外接框
+    class BoxListener : iParsing.IExtRenderListener
+    {
+        readonly float _pageW, _pageH;
+        public bool Has;
+        public float MinX, MinY, MaxX, MaxY;
+        bool _pathHas;
+        float _pMinX, _pMinY, _pMaxX, _pMaxY;
+
+        public BoxListener(float pageW, float pageH) { _pageW = pageW; _pageH = pageH; }
+
+        void Merge(float x0, float y0, float x1, float y1)
+        {
+            if (x0 > x1) { float t = x0; x0 = x1; x1 = t; }
+            if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
+            if (!Has) { Has = true; MinX = x0; MinY = y0; MaxX = x1; MaxY = y1; return; }
+            if (x0 < MinX) MinX = x0;
+            if (y0 < MinY) MinY = y0;
+            if (x1 > MaxX) MaxX = x1;
+            if (y1 > MaxY) MaxY = y1;
+        }
+
+        void AddPathPoint(iParsing.Matrix m, float x, float y)
+        {
+            float px = x * m[iParsing.Matrix.I11] + y * m[iParsing.Matrix.I21] + m[iParsing.Matrix.I31];
+            float py = x * m[iParsing.Matrix.I12] + y * m[iParsing.Matrix.I22] + m[iParsing.Matrix.I32];
+            if (!_pathHas) { _pathHas = true; _pMinX = _pMaxX = px; _pMinY = _pMaxY = py; return; }
+            if (px < _pMinX) _pMinX = px;
+            if (py < _pMinY) _pMinY = py;
+            if (px > _pMaxX) _pMaxX = px;
+            if (py > _pMaxY) _pMaxY = py;
+        }
+
+        public void ModifyPath(iParsing.PathConstructionRenderInfo info)
+        {
+            if (info.SegmentData == null) return;
+            IList<float> d = info.SegmentData;
+            iParsing.Matrix m = info.Ctm;
+            switch (info.Operation)
+            {
+                case iParsing.PathConstructionRenderInfo.MOVETO:
+                case iParsing.PathConstructionRenderInfo.LINETO:
+                    AddPathPoint(m, d[0], d[1]);
+                    break;
+                case iParsing.PathConstructionRenderInfo.CURVE_123:
+                    AddPathPoint(m, d[0], d[1]);
+                    AddPathPoint(m, d[2], d[3]);
+                    AddPathPoint(m, d[4], d[5]);
+                    break;
+                case iParsing.PathConstructionRenderInfo.CURVE_23:
+                case iParsing.PathConstructionRenderInfo.CURVE_13:
+                    AddPathPoint(m, d[0], d[1]);
+                    AddPathPoint(m, d[2], d[3]);
+                    break;
+                case iParsing.PathConstructionRenderInfo.RECT:
+                    {
+                        float x = d[0], y = d[1], w = d[2], h = d[3];
+                        AddPathPoint(m, x, y);
+                        AddPathPoint(m, x + w, y);
+                        AddPathPoint(m, x, y + h);
+                        AddPathPoint(m, x + w, y + h);
+                        break;
+                    }
+            }
+        }
+
+        public iParsing.Path RenderPath(iParsing.PathPaintingRenderInfo info)
+        {
+            if (info.Operation != iParsing.PathPaintingRenderInfo.NO_OP && _pathHas)
+            {
+                // 铺满整页的矩形通常是白色底图，不算有效内容
+                bool coversPage = (_pMaxX - _pMinX) >= _pageW * 0.98f && (_pMaxY - _pMinY) >= _pageH * 0.98f;
+                if (!coversPage)
+                    Merge(_pMinX, _pMinY, _pMaxX, _pMaxY);
+            }
+            _pathHas = false;
+            return null;
+        }
+
+        public void ClipPath(int rule) { }
+        public void BeginTextBlock() { }
+        public void EndTextBlock() { }
+
+        public void RenderImage(iParsing.ImageRenderInfo info)
+        {
+            iParsing.Matrix m = info.GetImageCTM();
+            float[] px = { 0, 1, 0, 1 }, py = { 0, 0, 1, 1 };
+            float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
+            for (int i = 0; i < 4; i++)
+            {
+                float x = px[i] * m[iParsing.Matrix.I11] + py[i] * m[iParsing.Matrix.I21] + m[iParsing.Matrix.I31];
+                float y = px[i] * m[iParsing.Matrix.I12] + py[i] * m[iParsing.Matrix.I22] + m[iParsing.Matrix.I32];
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+            Merge(minX, minY, maxX, maxY);
+        }
+
+        public void RenderText(iParsing.TextRenderInfo info)
+        {
+            try
+            {
+                AddLine(info.GetBaseline());
+                AddLine(info.GetAscentLine());
+                AddLine(info.GetDescentLine());
+            }
+            catch { }
+        }
+
+        void AddLine(iParsing.LineSegment seg)
+        {
+            if (seg == null) return;
+            iParsing.Vector s = seg.GetStartPoint(), e = seg.GetEndPoint();
+            Merge(Math.Min(s[0], e[0]), Math.Min(s[1], e[1]), Math.Max(s[0], e[0]), Math.Max(s[1], e[1]));
+        }
+    }
+
+    // 页面资源（/Resources 可能挂在父节点上）
+    static PdfDictionary GetPageResources(PdfReader reader, int pageNo)
+    {
+        PdfDictionary page = reader.GetPageN(pageNo);
+        while (page != null)
+        {
+            PdfDictionary d = PdfReader.GetPdfObject(page.Get(PdfName.RESOURCES)) as PdfDictionary;
+            if (d != null) return d;
+            page = PdfReader.GetPdfObject(page.Get(PdfName.PARENT)) as PdfDictionary;
+        }
+        return null;
+    }
+
+    // 分析一页：空白页返回 null；否则返回该页（含裁白边后的内容外接框）。
+    // 旋转页或解析异常时退回整页，不裁也不跳过，保证内容不丢。
+    static SrcPage AnalyzePage(PdfReader r, int p)
+    {
+        SrcPage sp = new SrcPage();
+        sp.Reader = r;
+        sp.PageNo = p;
+        try
+        {
+            iText.Rectangle rect = r.GetPageSize(p);
+            if (r.GetPageRotation(p) == 0)
+            {
+                BoxListener l = new BoxListener(rect.Width, rect.Height);
+                iParsing.PdfContentStreamProcessor proc = new iParsing.PdfContentStreamProcessor(l);
+                byte[] bytes = iParsing.ContentByteUtils.GetContentBytesForPage(r, p);
+                proc.ProcessContent(bytes, GetPageResources(r, p));
+                if (!l.Has) return null;   // 空白页
+                float bx0 = Math.Max(l.MinX, rect.Left);
+                float by0 = Math.Max(l.MinY, rect.Bottom);
+                float bx1 = Math.Min(l.MaxX, rect.Right);
+                float by1 = Math.Min(l.MaxY, rect.Top);
+                if (bx1 - bx0 < 1f || by1 - by0 < 1f) return null;
+                sp.Crop = true;
+                sp.X0 = bx0 - rect.Left;
+                sp.Y0 = by0 - rect.Bottom;
+                sp.X1 = bx1 - rect.Left;
+                sp.Y1 = by1 - rect.Bottom;
+            }
+        }
+        catch
+        {
+            sp.Crop = false;
+        }
+        return sp;
+    }
+
     // ===== 构建：special=true 专票复制模式 / false 普票配对模式 =====
     internal static byte[] Build(List<string> paths, bool special, ref int invoiceCount, ref int outPages)
     {
@@ -1158,7 +1337,7 @@ static class Program
         doc.Open();
 
         var readers = new List<PdfReader>();
-        var pages = new List<KeyValuePair<PdfReader, int>>();
+        var pages = new List<SrcPage>();
         Exception closeErr = null;
         try
         {
@@ -1167,7 +1346,10 @@ static class Program
                 PdfReader r = new PdfReader(file);
                 readers.Add(r);
                 for (int p = 1; p <= r.NumberOfPages; p++)
-                    pages.Add(new KeyValuePair<PdfReader, int>(r, p));
+                {
+                    SrcPage sp = AnalyzePage(r, p);
+                    if (sp != null) pages.Add(sp);
+                }
             }
             invoiceCount = pages.Count;
             if (invoiceCount == 0) throw new Exception("源文件没有可用的页面。");
@@ -1178,8 +1360,8 @@ static class Program
                 {
                     if (outPages > 0) doc.NewPage();
                     PdfContentByte cb = writer.DirectContent;
-                    PlaceInBand(cb, writer, pages[i].Key, pages[i].Value, pageW, margin + bandH + gap, margin, bandH);
-                    PlaceInBand(cb, writer, pages[i].Key, pages[i].Value, pageW, margin, margin, bandH);
+                    PlaceInBand(cb, writer, pages[i], pageW, margin + bandH + gap, margin, bandH);
+                    PlaceInBand(cb, writer, pages[i], pageW, margin, margin, bandH);
                     DrawCutLine(cb, pageW, margin, bandH, gap);
                     outPages++;
                 }
@@ -1190,9 +1372,9 @@ static class Program
                 {
                     if (outPages > 0) doc.NewPage();
                     PdfContentByte cb = writer.DirectContent;
-                    PlaceInBand(cb, writer, pages[i].Key, pages[i].Value, pageW, margin + bandH + gap, margin, bandH);
+                    PlaceInBand(cb, writer, pages[i], pageW, margin + bandH + gap, margin, bandH);
                     if (i + 1 < pages.Count)
-                        PlaceInBand(cb, writer, pages[i + 1].Key, pages[i + 1].Value, pageW, margin, margin, bandH);
+                        PlaceInBand(cb, writer, pages[i + 1], pageW, margin, margin, bandH);
                     DrawCutLine(cb, pageW, margin, bandH, gap);
                     outPages++;
                 }
@@ -1213,17 +1395,30 @@ static class Program
         return ms.ToArray();
     }
 
-    static void PlaceInBand(PdfContentByte cb, PdfWriter writer, PdfReader reader, int pageNo,
+    static void PlaceInBand(PdfContentByte cb, PdfWriter writer, SrcPage src,
         float pageW, float bandBottomY, float margin, float bandH)
     {
-        PdfImportedPage page = writer.GetImportedPage(reader, pageNo);
+        PdfImportedPage page = writer.GetImportedPage(src.Reader, src.PageNo);
+        float x0 = 0f, y0 = 0f, w = page.Width, h = page.Height;
+        if (src.Crop)
+        {
+            x0 = src.X0; y0 = src.Y0;
+            w = src.X1 - src.X0;
+            h = src.Y1 - src.Y0;
+        }
         float availW = pageW - 2f * margin;
-        float scale = Math.Min(availW / page.Width, bandH / page.Height);
-        float w = page.Width * scale;
-        float h = page.Height * scale;
-        float x = (pageW - w) / 2f;
-        float y = bandBottomY + (bandH - h) / 2f;
-        cb.AddTemplate(page, scale, 0f, 0f, scale, x, y);
+        float scale = Math.Min(availW / w, bandH / h);
+        float dw = w * scale;
+        float dh = h * scale;
+        float x = (pageW - dw) / 2f;
+        float y = bandBottomY + (bandH - dh) / 2f;
+        // 裁到目标区域，避免源页面的底图/白边溢出到相邻半页
+        cb.SaveState();
+        cb.Rectangle(x, y, dw, dh);
+        cb.Clip();
+        cb.NewPath();
+        cb.AddTemplate(page, scale, 0f, 0f, scale, x - x0 * scale, y - y0 * scale);
+        cb.RestoreState();
     }
 
     static void DrawCutLine(PdfContentByte cb, float pageW, float margin, float bandH, float gap)

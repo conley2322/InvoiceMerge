@@ -15,12 +15,14 @@ Windows 单文件工具，纯本地处理，不联网、不上传、不收集任
 | **专用发票** | `0` | 每张票**上下复制两份**放满一页 A4；多个文件生成一份多页 PDF，每张票占一页 |
 | **普通发票** | `1` | 发票按顺序**两两配对**：上 = 第 1 张，下 = 第 2 张；单张或奇数尾张只放上半，下半留白 |
 
+每页会自动裁掉四周白边（A4 上半页的电子票也能铺满半页），空白页自动跳过。
+
 版式参数（与原纸质打印版一致）：
 
 - A4 竖版 595.28 × 841.89 pt
 - 上下边距 28 pt，两票间距 16 pt
 - 裁切虚线 0.5 pt，RGB(180, 180, 180)，线型 `[4 4]`
-- 发票等比缩放、居中，矢量保真（文字可选中，不是截图）
+- 发票按内容外接框裁掉白边后等比缩放、铺满半页，矢量保真（文字可选中，不是截图）
 
 输出文件：`专票拼版_yyyyMMdd_HHmmss.pdf` / `普票拼版_yyyyMMdd_HHmmss.pdf`，自动保存在**第一张发票所在目录**，并自动打开。
 
@@ -28,15 +30,19 @@ Windows 单文件工具，纯本地处理，不联网、不上传、不收集任
 
 ## 下载
 
-直接取 [release/InvoiceMerge_v15.exe](release/InvoiceMerge_v15.exe)（9.16 MB / 9,609,728 字节）。
+发行版统一用**压缩包**提供：取 [release/InvoiceMerge_v16.zip](release/InvoiceMerge_v16.zip)（5.3 MB），解压出 `InvoiceMerge_v16.exe` 双击即用。
 
 - 单文件版：两个依赖 DLL 已嵌入 exe 内部，复制到任何目录双击即可运行，不需要同目录放 DLL。
 - 运行环境：Windows + .NET Framework 4.x（Win10/11 自带，无需另外安装）。
 - 界面：无边框圆角面板（Win11 走系统圆角 + 投影，Win10 自动回退），按住空白处可拖动；右上角有 GitHub 图标，点击直达本仓库。
 
+> **为什么发行版都发压缩包、不发裸 exe？**
+> 从浏览器直接下载未签名的 exe，Windows 会给它打上「网络来源」标记（Mark of the Web），双击时弹「打开文件 - 安全警告 / 无法验证发布者」。压缩包解压出来的 exe 不带该标记（推荐用 7-Zip / WinRAR 解压；若用 Windows 自带解压仍弹窗，右键 exe → 属性 → 勾选「解除锁定」，或对压缩包先解除锁定再解压）。
+> 想彻底对所有人消除该提示，需要购买受信任的代码签名证书给 exe 签名。
+
 > **国内网络下载不下来怎么办？**
 > GitHub 的文件直链走 `raw.githubusercontent.com`，在国内经常被阻断。三个办法任选：
-> 1. 把仓库 clone 下来，直接取 `release/` 目录里的 exe：
+> 1. 把仓库 clone 下来，直接取 `release/` 目录里的压缩包：
 >    `git clone https://github.com/conley2322/InvoiceMerge.git`
 > 2. 在直链前面拼一个可用的 GitHub 加速镜像前缀再下载；
 > 3. 打开仓库网页 → `release` 目录 → 点文件名 → 页面上点 `Download raw file`，如果这个按钮也没反应，说明是直链被墙，只能用前两种。
@@ -124,6 +130,8 @@ InvoiceMerge.exe --where      :: 自身路径 + iTextSharp 加载来源（来源
    - `BouncyCastle.Cryptography.dll` —— NuGet 包 `BouncyCastle.Cryptography` 2.x
 
 然后双击 `build.bat`。编译脚本会自动补 UTF-8 BOM、嵌入两个 DLL、引用系统的 `System.Windows.Forms` / `System.Drawing`（图形界面所需，均为 Windows 自带）、嵌入 `assets\app.ico` 图标（如存在）、跑 `--version` 自检，并把 exe 单独拷到空目录做「无 DLL 运行」验证。
+
+发布时把编译好的 exe 压成 zip 放进 `release/`（发行版统一用压缩包分发，避免浏览器直接下载裸 exe 触发安全警告）。
 
 ---
 
