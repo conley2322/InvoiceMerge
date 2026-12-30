@@ -31,7 +31,7 @@ using iParsing = iTextSharp.text.pdf.parser;   // 别名避免 Path 与 System.I
 
 static class Program
 {
-    const string Ver = "v16";
+    const string Ver = "v17";
 
     [STAThread]
     static int Main(string[] args)
@@ -455,26 +455,36 @@ static class Program
     {
         enum Phase { Empty, Ready, Busy, Fail }
 
-        // 布局常量（ClientSize 408 x 384）
+        // 布局常量（ClientSize 648 x 384 = 左侧操作区 408 + 右侧预览区 240）
         const int CW = 408, CH = 384, PadX = 20;
+        const int PreviewW = 240;
+        const int TotalW = CW + PreviewW;
         const int CardW = CW - PadX * 2;
         const int CardH = 62;
         const string RepoUrl = "https://github.com/conley2322/InvoiceMerge";
         const string QuickUrl = "https://getquicker.net/Sharedaction?code=e42cf181-8242-4428-776e-08df37bc8114";
 
-        readonly Rectangle _rcClose = new Rectangle(CW - PadX - 24, 16, 24, 24);
-        readonly Rectangle _rcGit = new Rectangle(CW - PadX - 56, 16, 24, 24);
-        readonly Rectangle _rcQuick = new Rectangle(CW - PadX - 88, 16, 24, 24);
+        readonly Rectangle _rcClose = new Rectangle(TotalW - PadX - 24, 16, 24, 24);
+        readonly Rectangle _rcGit = new Rectangle(TotalW - PadX - 56, 16, 24, 24);
+        readonly Rectangle _rcQuick = new Rectangle(TotalW - PadX - 88, 16, 24, 24);
         readonly Rectangle _rcDrop = new Rectangle(PadX, 66, CW - PadX * 2, 113);
         readonly Rectangle _rcBar = new Rectangle(PadX, 66, CW - PadX * 2, 44);
         readonly Rectangle _rcCard1 = new Rectangle(PadX, 193, CardW, CardH);
         readonly Rectangle _rcCard2 = new Rectangle(PadX, 265, CardW, CardH);
         readonly Rectangle _rcCancel = new Rectangle(CW - PadX - 74, 340, 74, 28);
-        readonly Rectangle _rcTip = new Rectangle(CW - PadX - 244, 48, 244, 52);
-        readonly Rectangle _rcTipHit = new Rectangle(CW - PadX - 244, 40, 244, 60);
+        readonly Rectangle _rcTip = new Rectangle(TotalW - PadX - 244, 48, 244, 52);
+        readonly Rectangle _rcTipHit = new Rectangle(TotalW - PadX - 244, 40, 244, 60);
+
+        // 预览用的发票条目（页号 + 来源文件名）
+        class PrevInv
+        {
+            public int No;
+            public string Name;
+        }
 
         Phase _phase = Phase.Empty;
         List<string> _files = new List<string>();
+        List<PrevInv> _preview = new List<PrevInv>();
         int _skipped;
         int _hover;                 // 0 无 / 1 投放区 / 2 卡1 / 3 卡2 / 4 取消 / 5 关闭 / 6 GitHub / 7 Quicker
         bool _dragOver;
@@ -490,6 +500,7 @@ static class Program
         {
             if (files != null && files.Count > 0) _files = files;
             BuildWindow();
+            RefreshPreview();
             _phase = _files.Count > 0 ? Phase.Ready : Phase.Empty;
         }
 
@@ -507,7 +518,7 @@ static class Program
             BackColor = Skin.Surface;
             DoubleBuffered = true;
             Font = new Font("微软雅黑", 9f);
-            ClientSize = new Size(CW, CH);
+            ClientSize = new Size(TotalW, CH);
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
 
@@ -551,7 +562,7 @@ static class Program
             try { hr = DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int)); }
             catch { hr = -1; }
             if (hr != 0)
-                Region = new Region(Draw.RoundRect(new RectangleF(0, 0, CW, CH), Skin.Radius));
+                Region = new Region(Draw.RoundRect(new RectangleF(0, 0, TotalW, CH), Skin.Radius));
         }
 
         // ---------- 状态 ----------
@@ -559,9 +570,35 @@ static class Program
         {
             _files = files;
             _skipped = skipped;
+            RefreshPreview();
             _phase = _files.Count > 0 ? Phase.Ready : Phase.Empty;
             _failText = "";
             Invalidate();
+        }
+
+        // 扫描输入文件，生成预览用的发票页清单（与 Build 的空白页规则一致）
+        void RefreshPreview()
+        {
+            _preview = new List<PrevInv>();
+            for (int fi = 0; fi < _files.Count; fi++)
+            {
+                PdfReader r = null;
+                try
+                {
+                    r = new PdfReader(_files[fi]);
+                    string baseName = Path.GetFileNameWithoutExtension(_files[fi]);
+                    for (int p = 1; p <= r.NumberOfPages; p++)
+                    {
+                        if (Program.AnalyzePage(r, p) == null) continue;
+                        PrevInv inv = new PrevInv();
+                        inv.No = _preview.Count + 1;
+                        inv.Name = r.NumberOfPages > 1 ? baseName + " #" + p : baseName;
+                        _preview.Add(inv);
+                    }
+                }
+                catch { }
+                finally { if (r != null) { try { r.Close(); } catch { } } }
+            }
         }
 
         void AddPaths(string[] paths)
@@ -775,7 +812,7 @@ static class Program
             g.Clear(Skin.Surface);
 
             // 外框
-            Draw.Stroke(g, new RectangleF(0.5f, 0.5f, CW - 1f, CH - 1f), Skin.Radius, Skin.WindowLine, 1f);
+            Draw.Stroke(g, new RectangleF(0.5f, 0.5f, TotalW - 1f, CH - 1f), Skin.Radius, Skin.WindowLine, 1f);
 
             DrawHeader(g);
 
@@ -783,6 +820,8 @@ static class Program
             else if (_phase == Phase.Ready) DrawReady(g);
             else if (_phase == Phase.Busy) DrawBusy(g);
             else DrawFail(g);
+
+            if (_phase == Phase.Empty || _phase == Phase.Ready) DrawPreview(g);
 
             if (_phase != Phase.Busy) DrawFooter(g);
 
@@ -867,7 +906,13 @@ static class Program
             string summary = SummaryLine();
             using (var f = new Font("微软雅黑", 8.5f))
             using (var b = new SolidBrush(Skin.AccentDeep))
-                g.DrawString(summary, f, b, new RectangleF(_rcBar.X + 36, _rcBar.Y + 15f, _rcBar.Width - 96, 18f));
+            using (var sf = new StringFormat())
+            {
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(summary, f, b, new RectangleF(_rcBar.X + 36, _rcBar.Y + 13f, _rcBar.Width - 96, 18f), sf);
+            }
 
             using (var f = new Font("微软雅黑", 8.25f))
             using (var b = new SolidBrush(hot ? Skin.Accent : Color.FromArgb(120, 140, 190)))
@@ -1014,10 +1059,136 @@ static class Program
             var names = new List<string>();
             int show = Math.Min(_files.Count, 3);
             for (int i = 0; i < show; i++) names.Add(Path.GetFileName(_files[i]));
-            string s = string.Join("、", names.ToArray());
-            if (_files.Count > show) s += " 等 " + _files.Count + " 个";
-            else if (_files.Count == 1) s = names[0];
+            string s = "共 " + _files.Count + " 个文件";
+            if (names.Count > 0) s += " · " + string.Join("、", names.ToArray());
+            if (_files.Count > show) s += " 等";
             return s;
+        }
+
+        // ---------- 拼版预览（右侧） ----------
+        void DrawPreview(Graphics g)
+        {
+            using (var pen = new Pen(Skin.WindowLine, 1f))
+                g.DrawLine(pen, CW + 2f, 16f, CW + 2f, CH - 16f);
+
+            float x0 = CW + 20f, w = PreviewW - 40f;
+            using (var f = new Font("微软雅黑", 10f, FontStyle.Bold))
+            using (var b = new SolidBrush(Skin.TextStrong))
+                g.DrawString("拼版预览", f, b, x0, 66f);
+
+            if (_phase == Phase.Empty || _preview.Count == 0)
+            {
+                using (var f = new Font("微软雅黑", 8.25f))
+                using (var b = new SolidBrush(Skin.TextFaint))
+                {
+                    StringFormat sf = Center();
+                    g.DrawString(_phase == Phase.Empty ? "添加文件后在这里预览拼版效果" : "没有可用的发票页",
+                        f, b, new RectangleF(x0, 112f, w, 60f), sf);
+                }
+                return;
+            }
+
+            bool special = _hover == 2;   // 悬停专票卡时预览专票版式，其余显示普票版式
+            int invCount = _preview.Count;
+            int pages = special ? invCount : (invCount + 1) / 2;
+
+            using (var f = new Font("微软雅黑", 8.25f))
+            using (var b = new SolidBrush(Skin.AccentDeep))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Near })
+                g.DrawString(special ? "专用发票" : "普通发票", f, b, new RectangleF(x0, 68f, w, 18f), sf);
+
+            string sub = invCount + " 张票 → " + pages + " 页 A4";
+            if (pages > 4) sub += "（预览前 4 页）";
+            using (var f = new Font("微软雅黑", 8.25f))
+            using (var b = new SolidBrush(Skin.TextMuted))
+                g.DrawString(sub, f, b, x0, 88f);
+
+            const float tw = 76f, th = 107f, gapX = 24f, capH = 16f, gapY = 6f;
+            float startY = 114f;
+            int maxShow = Math.Min(pages, 4);
+            for (int i = 0; i < maxShow; i++)
+            {
+                int row = i / 2, col = i % 2;
+                int rowCount = Math.Min(2, maxShow - row * 2);
+                float rowW = rowCount * tw + (rowCount - 1) * gapX;
+                float sx = x0 + (w - rowW) / 2f + col * (tw + gapX);
+                float sy = startY + row * (th + capH + gapY);
+                PrevInv top, bottom;
+                if (special)
+                {
+                    top = _preview[i];
+                    bottom = _preview[i];
+                }
+                else
+                {
+                    top = _preview[i * 2];
+                    bottom = (i * 2 + 1 < invCount) ? _preview[i * 2 + 1] : null;
+                }
+                DrawThumb(g, new RectangleF(sx, sy, tw, th), top, bottom, i + 1);
+            }
+        }
+
+        void DrawThumb(Graphics g, RectangleF rc, PrevInv top, PrevInv bottom, int pageNo)
+        {
+            Draw.Fill(g, rc, 3f, Color.White);
+            Draw.Stroke(g, rc, 3f, Skin.CardLine, 1f);
+
+            float pad = 4f, mid = rc.Y + rc.Height / 2f;
+            float slotH = (rc.Height - pad * 2f - 6f) / 2f;
+            RectangleF s1 = new RectangleF(rc.X + pad, rc.Y + pad, rc.Width - pad * 2f, slotH);
+            RectangleF s2 = new RectangleF(rc.X + pad, rc.Bottom - pad - slotH, rc.Width - pad * 2f, slotH);
+            DrawSlot(g, s1, top);
+            DrawSlot(g, s2, bottom);
+
+            using (var pen = new Pen(Color.FromArgb(190, 198, 214), 0.8f))
+            {
+                pen.DashStyle = DashStyle.Custom;
+                pen.DashPattern = new float[] { 2.2f, 1.8f };
+                g.DrawLine(pen, rc.X + 2f, mid, rc.Right - 2f, mid);
+            }
+
+            using (var f = new Font("微软雅黑", 7.5f))
+            using (var b = new SolidBrush(Skin.TextMuted))
+            {
+                StringFormat sf = Center();
+                g.DrawString("第 " + pageNo + " 页", f, b,
+                    new RectangleF(rc.X, rc.Bottom + 1f, rc.Width, 14f), sf);
+            }
+        }
+
+        void DrawSlot(Graphics g, RectangleF rc, PrevInv inv)
+        {
+            if (inv == null)
+            {
+                using (GraphicsPath p = Draw.RoundRect(rc, 2f))
+                using (var pen = new Pen(Color.FromArgb(215, 222, 236), 1f))
+                {
+                    pen.DashStyle = DashStyle.Custom;
+                    pen.DashPattern = new float[] { 2f, 1.8f };
+                    g.DrawPath(pen, p);
+                }
+                using (var f = new Font("微软雅黑", 7f))
+                using (var b = new SolidBrush(Skin.TextFaint))
+                {
+                    StringFormat sf = Center();
+                    g.DrawString("空白", f, b, rc, sf);
+                }
+                return;
+            }
+            Draw.Fill(g, rc, 2f, Color.FromArgb(233, 241, 255));
+            Draw.Stroke(g, rc, 2f, Color.FromArgb(201, 214, 245), 1f);
+
+            using (var f = new Font("微软雅黑", 7.5f, FontStyle.Bold))
+            using (var b = new SolidBrush(Skin.AccentDeep))
+            using (var sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                g.DrawString(inv.No + ". " + inv.Name, f, b,
+                    new RectangleF(rc.X + 2f, rc.Y + 1f, rc.Width - 4f, rc.Height - 2f), sf);
+            }
         }
     }
 
@@ -1286,33 +1457,38 @@ static class Program
         return null;
     }
 
-    // 分析一页：空白页返回 null；否则返回该页（含裁白边后的内容外接框）。
-    // 旋转页或解析异常时退回整页，不裁也不跳过，保证内容不丢。
-    static SrcPage AnalyzePage(PdfReader r, int p)
+    // 分析一页：仅当内容流里没有任何「绘制类」操作符时才算空白页并跳过；
+    // 其余页面一律保留，能算出内容外接框就裁白边，算不出/异常就退回整页，保证不丢票。
+    internal static SrcPage AnalyzePage(PdfReader r, int p)
     {
         SrcPage sp = new SrcPage();
         sp.Reader = r;
         sp.PageNo = p;
         try
         {
+            byte[] bytes = iParsing.ContentByteUtils.GetContentBytesForPage(r, p);
+            if (HasNoPaintOp(bytes)) return null;
             iText.Rectangle rect = r.GetPageSize(p);
             if (r.GetPageRotation(p) == 0)
             {
                 BoxListener l = new BoxListener(rect.Width, rect.Height);
                 iParsing.PdfContentStreamProcessor proc = new iParsing.PdfContentStreamProcessor(l);
-                byte[] bytes = iParsing.ContentByteUtils.GetContentBytesForPage(r, p);
                 proc.ProcessContent(bytes, GetPageResources(r, p));
-                if (!l.Has) return null;   // 空白页
-                float bx0 = Math.Max(l.MinX, rect.Left);
-                float by0 = Math.Max(l.MinY, rect.Bottom);
-                float bx1 = Math.Min(l.MaxX, rect.Right);
-                float by1 = Math.Min(l.MaxY, rect.Top);
-                if (bx1 - bx0 < 1f || by1 - by0 < 1f) return null;
-                sp.Crop = true;
-                sp.X0 = bx0 - rect.Left;
-                sp.Y0 = by0 - rect.Bottom;
-                sp.X1 = bx1 - rect.Left;
-                sp.Y1 = by1 - rect.Bottom;
+                if (l.Has)
+                {
+                    float bx0 = Math.Max(l.MinX, rect.Left);
+                    float by0 = Math.Max(l.MinY, rect.Bottom);
+                    float bx1 = Math.Min(l.MaxX, rect.Right);
+                    float by1 = Math.Min(l.MaxY, rect.Top);
+                    if (bx1 - bx0 >= 1f && by1 - by0 >= 1f)
+                    {
+                        sp.Crop = true;
+                        sp.X0 = bx0 - rect.Left;
+                        sp.Y0 = by0 - rect.Bottom;
+                        sp.X1 = bx1 - rect.Left;
+                        sp.Y1 = by1 - rect.Bottom;
+                    }
+                }
             }
         }
         catch
@@ -1320,6 +1496,103 @@ static class Program
             sp.Crop = false;
         }
         return sp;
+    }
+
+    // 内容流里是否存在绘制类操作符（填充/描边/文字/图片）；只有状态操作（q Q cm gs 颜色等）视为空白页
+    static bool HasNoPaintOp(byte[] content)
+    {
+        if (content == null || content.Length == 0) return true;
+        int i = 0, n = content.Length;
+        while (i < n)
+        {
+            byte c = content[i];
+            if (c == '%')
+            {
+                while (i < n && content[i] != '\n' && content[i] != '\r') i++;
+                continue;
+            }
+            if (c == '(')
+            {
+                i = SkipPdfString(content, i);
+                continue;
+            }
+            if (c == '<')
+            {
+                if (i + 1 < n && content[i + 1] == '<') { i += 2; continue; }
+                while (i < n && content[i] != '>') i++;
+                i++;
+                continue;
+            }
+            if (c == '>' || c == '[' || c == ']' || c == '{' || c == '}')
+            {
+                i++;
+                continue;
+            }
+            if (c == '/')
+            {
+                i++;
+                while (i < n && !IsPdfDelim(content[i])) i++;
+                continue;
+            }
+            if (IsPdfWhite(c)) { i++; continue; }
+            int start = i;
+            while (i < n && !IsPdfDelim(content[i])) i++;
+            int len = i - start;
+            if (len <= 0) { i++; continue; }
+            if (IsNumberToken(content, start, len)) continue;
+            string op = Encoding.ASCII.GetString(content, start, len);
+            if (IsPaintOp(op)) return false;
+        }
+        return true;
+    }
+
+    static int SkipPdfString(byte[] d, int i)
+    {
+        int depth = 0, n = d.Length;
+        while (i < n)
+        {
+            byte c = d[i];
+            if (c == '\\') { i += 2; continue; }
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth <= 0) return i + 1;
+            }
+            i++;
+        }
+        return n;
+    }
+
+    static bool IsPdfWhite(byte b)
+    {
+        return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32;
+    }
+
+    static bool IsPdfDelim(byte b)
+    {
+        if (IsPdfWhite(b)) return true;
+        return b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+            || b == '{' || b == '}' || b == '/' || b == '%';
+    }
+
+    static bool IsNumberToken(byte[] d, int start, int len)
+    {
+        byte c = d[start];
+        return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+    }
+
+    static bool IsPaintOp(string op)
+    {
+        switch (op)
+        {
+            case "S": case "s": case "f": case "F": case "f*":
+            case "B": case "B*": case "b": case "b*":
+            case "Tj": case "TJ": case "'": case "\"":
+            case "Do": case "BI": case "sh":
+                return true;
+        }
+        return false;
     }
 
     // ===== 构建：special=true 专票复制模式 / false 普票配对模式 =====
