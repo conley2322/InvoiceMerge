@@ -4,7 +4,7 @@
 
 Windows 单文件工具，纯本地处理，不联网、不上传、不收集任何数据。**把发票 PDF 拖到 exe 图标上就能用**，也保留命令行模式供脚本调用。
 
-> 不想装 exe？配套的 **[Quicker 动作](https://getquicker.net/Sharedaction?code=e42cf181-8242-4428-776e-08df37bc8114)** 用纯代码实现同样效果，选中发票一键拼版，见[下文](#在-quicker-中使用)。
+> 不想装 exe？配套的 **[Quicker 动作](https://getquicker.net/Sharedaction?code=e42cf181-8242-4428-776e-08df37bc8114)** 用纯代码实现同样效果，选中发票一键拼版；想让 Quicker 里也有预览/拖拽/识别等全部功能，用 [exe 版动作](quicker/一键A4发票拼版_exe版.qka)，见[下文](#在-quicker-中使用)。
 
 ---
 
@@ -119,6 +119,16 @@ InvoiceMerge.exe --where      :: 自身路径 + iTextSharp 加载来源（来源
 用法：在资源管理器里选中一个或多个发票 PDF → 运行动作 → 在弹窗里选「专用发票 / 普通发票」→ 成品生成在发票所在目录并自动打开。动作调用 Quicker 自带的 `PdfSharp.dll` 完成排版，不安装额外程序、不留临时文件，排版规格与本文档一致。
 
 需要 Quicker 本体（免费版即可）：https://getquicker.net/Download
+
+### exe 版动作（功能与面板完全一致）
+
+纯 PdfSharp 动作做不到裁白边、预览拖拽、金额/类型识别、OCR（PdfSharp 没有文本提取和内容解析能力）。想让 Quicker 里也用上全部新功能，可以改用仓库里的 [quicker/一键A4发票拼版_exe版.qka](quicker/一键A4发票拼版_exe版.qka)：
+
+1. 把 `InvoiceMerge_v21.exe` 放到桌面 / 下载文件夹（或任意位置，把脚本里的 `ExePath` 改成实际路径，或设置环境变量 `INVOICEMERGE_EXE`）；
+2. 在 Quicker 里导入 `quicker/一键A4发票拼版_exe版.qka`（或打开原动作，把「运行C#代码」步骤的脚本替换为该文件里 `InvoiceExec` 那段）；
+3. 选中发票 PDF 运行动作 → 弹出拼版面板，预览、拖拽、右键删除、识别、OCR 全部可用。
+
+脚本里 `Silent = true` 时改为静默模式：带上原动作选的类型（`0` 专票 / `1` 普票）调用 exe 命令行模式直接出成品（同样带裁白边、跳空白页修复），不弹面板。
 
 如果反过来想让 exe 被 Quicker 调用（例如已有基于 exe 的流程），用「运行或打开」模块，参数写法：
 
