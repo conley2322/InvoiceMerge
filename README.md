@@ -30,7 +30,7 @@ Windows 单文件工具，纯本地处理，不联网、不上传、不收集任
 
 ## 下载
 
-发行版统一用**压缩包**提供：取 [release/InvoiceMerge_v20.zip](release/InvoiceMerge_v20.zip)（5.3 MB），解压出 `InvoiceMerge_v20.exe` 双击即用。
+发行版统一用**压缩包**提供：取 [release/InvoiceMerge_v21.zip](release/InvoiceMerge_v21.zip)（5.3 MB），解压出 `InvoiceMerge_v21.exe` 双击即用。
 
 - 单文件版：两个依赖 DLL 已嵌入 exe 内部，复制到任何目录双击即可运行，不需要同目录放 DLL。
 - 运行环境：Windows + .NET Framework 4.x（Win10/11 自带，无需另外安装）。

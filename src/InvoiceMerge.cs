@@ -35,7 +35,7 @@ using iParsing = iTextSharp.text.pdf.parser;   // 别名避免 Path 与 System.I
 
 static class Program
 {
-    const string Ver = "v20";
+    const string Ver = "v21";
 
     [STAThread]
     static int Main(string[] args)
@@ -559,7 +559,7 @@ static class Program
         readonly Rectangle _rcCard1R = new Rectangle(PadX, 24, CardW, CardH);   // 已选状态
         readonly Rectangle _rcCard2R = new Rectangle(PadX, 98, CardW, CardH);
         readonly Rectangle _rcGen = new Rectangle(PadX, 292, CardW, 42);
-        readonly Rectangle _rcClear = new Rectangle(CW - PadX - 74 - 46, CH - 44, 40, 20);
+        readonly Rectangle _rcClear = new Rectangle(CW - PadX - 74 - 46, 342, 40, 20);
         readonly Rectangle _rcCancel = new Rectangle(CW - PadX - 74, CH - 48, 74, 28);
         readonly Rectangle _rcPrev = new Rectangle(TotalW - PadX - 142, 42, 24, 22);
         readonly Rectangle _rcRange = new Rectangle(TotalW - PadX - 112, 42, 82, 22);
@@ -1435,7 +1435,7 @@ static class Program
             string hint;
             if (_phase == Phase.Empty) hint = "添加文件后才能选择发票类型";
             else if (_phase == Phase.Fail) hint = "按 Esc 或点取消关闭";
-            else hint = "拖拽调换 · 右键删除 · Enter 生成";
+            else hint = "拖拽调换 · 右键删除";
 
             using (var f = new Font("微软雅黑", 8.25f))
             using (var b = new SolidBrush(Skin.TextFaint))
