@@ -35,7 +35,7 @@ using iParsing = iTextSharp.text.pdf.parser;   // 别名避免 Path 与 System.I
 
 static class Program
 {
-    const string Ver = "v19";
+    const string Ver = "v20";
 
     [STAThread]
     static int Main(string[] args)
@@ -561,8 +561,8 @@ static class Program
         readonly Rectangle _rcGen = new Rectangle(PadX, 292, CardW, 42);
         readonly Rectangle _rcClear = new Rectangle(CW - PadX - 74 - 46, CH - 44, 40, 20);
         readonly Rectangle _rcCancel = new Rectangle(CW - PadX - 74, CH - 48, 74, 28);
-        readonly Rectangle _rcPrev = new Rectangle(TotalW - PadX - 104, 42, 24, 22);
-        readonly Rectangle _rcRange = new Rectangle(TotalW - PadX - 72, 42, 56, 22);
+        readonly Rectangle _rcPrev = new Rectangle(TotalW - PadX - 142, 42, 24, 22);
+        readonly Rectangle _rcRange = new Rectangle(TotalW - PadX - 112, 42, 82, 22);
         readonly Rectangle _rcNext = new Rectangle(TotalW - PadX - 24, 42, 24, 22);
         readonly Rectangle _rcTip = new Rectangle(TotalW - PadX - 244, 48, 244, 52);
         readonly Rectangle _rcTipHit = new Rectangle(TotalW - PadX - 244, 40, 244, 60);
@@ -578,19 +578,30 @@ static class Program
             public string Amount;   // 如 "50.00"，未识别为 null
         }
 
-        // 预览格子命中区（用于拖拽调换顺序）
+        // 一页的两个格子（上/下）
+        class PageSlot
+        {
+            public PrevInv Top;
+            public PrevInv Bottom;
+        }
+
+        // 预览格子命中区（用于拖拽调换 / 右键删除）
         class SlotHit
         {
             public RectangleF Rect;
-            public int Inv;         // -1 表示空白格
+            public int Page;
+            public int Slot;        // 0 上 / 1 下
+            public PrevInv Inv;     // null 表示空白格
         }
 
         Phase _phase = Phase.Empty;
         List<string> _files = new List<string>();
-        List<PrevInv> _preview = new List<PrevInv>();
+        List<PrevInv> _preview = new List<PrevInv>();   // 未删除的发票（按页序展平，用于识别汇总与模式切换）
+        List<PageSlot> _pages = new List<PageSlot>();   // 预览/生成用的格子布局
         bool _selSpecial;           // 当前选中的模式：true 专票 / false 普票
         readonly List<SlotHit> _slotHits = new List<SlotHit>();
-        int _invDragFrom = -1;
+        SlotHit _dragHit;           // 拖拽源格子
+        SlotHit _dropHit;           // 拖拽中悬停的目标格子
         bool _invDragActive;
         Point _invDragPoint;
         int _pageOffset;            // 预览翻页起点（每屏 6 页）
@@ -727,6 +738,46 @@ static class Program
             }
             if (nSpecial > 0 && nNormal == 0) _selSpecial = true;
             else if (nNormal > 0 && nSpecial == 0) _selSpecial = false;
+            RebuildPages();
+        }
+
+        // 按当前发票顺序生成格子布局（普票两两配对 / 专票上下同票）
+        void RebuildPages()
+        {
+            _pages = new List<PageSlot>();
+            if (_selSpecial)
+            {
+                foreach (PrevInv inv in _preview)
+                {
+                    PageSlot p = new PageSlot();
+                    p.Top = inv;
+                    p.Bottom = inv;
+                    _pages.Add(p);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < _preview.Count; i += 2)
+                {
+                    PageSlot p = new PageSlot();
+                    p.Top = _preview[i];
+                    p.Bottom = (i + 1 < _preview.Count) ? _preview[i + 1] : null;
+                    _pages.Add(p);
+                }
+            }
+        }
+
+        // 拖拽/删除后同步发票清单：按页序展平，跳过被删掉的格子并重新编号
+        void SyncPreviewFromPages()
+        {
+            List<PrevInv> list = new List<PrevInv>();
+            foreach (PageSlot p in _pages)
+            {
+                if (p.Top != null) list.Add(p.Top);
+                if (p.Bottom != null && p.Bottom != p.Top) list.Add(p.Bottom);
+            }
+            for (int i = 0; i < list.Count; i++) list[i].No = i + 1;
+            _preview = list;
         }
 
         void AddPaths(string[] paths)
@@ -825,39 +876,62 @@ static class Program
         // 当前版式下的输出页数
         int PreviewPages()
         {
-            if (_preview.Count == 0) return 0;
-            return _selSpecial ? _preview.Count : (_preview.Count + 1) / 2;
+            return _pages.Count;
         }
 
-        // 预览格子命中：返回发票下标；-1 空白格；-2 不在格子上
-        int SlotAt(Point pt)
+        // 预览格子命中：没点到格子返回 null
+        SlotHit SlotAt(Point pt)
         {
             foreach (SlotHit hit in _slotHits)
             {
-                if (hit.Rect.Contains(pt)) return hit.Inv;
+                if (hit.Rect.Contains(pt)) return hit;
             }
-            return -2;
+            return null;
         }
 
-        // 拖拽调换：from → to（to = -1 表示拖到空白格，移到最后）
-        void MoveInv(int from, int to)
+        // 拖拽调换：两格都有票 → 互换；目标为空白格 → 移过去，原格留白
+        void ApplyMove(SlotHit from, SlotHit to)
         {
-            if (from < 0 || from >= _preview.Count) return;
-            if (to == -1)
+            if (from == null || to == null || from.Inv == null) return;
+            if (from.Page < 0 || from.Page >= _pages.Count || to.Page < 0 || to.Page >= _pages.Count) return;
+            if (from.Page == to.Page && from.Slot == to.Slot) return;
+
+            if (_selSpecial)
             {
-                if (from == _preview.Count - 1) return;
-                PrevInv inv = _preview[from];
-                _preview.RemoveAt(from);
-                _preview.Add(inv);
+                // 专票：整页互换（上下同票）
+                if (from.Page == to.Page) return;
+                PageSlot a = _pages[from.Page], b = _pages[to.Page];
+                PrevInv ta = a.Top, ba = a.Bottom;
+                a.Top = b.Top; a.Bottom = b.Bottom;
+                b.Top = ta; b.Bottom = ba;
             }
             else
             {
-                if (to < 0 || to >= _preview.Count || to == from) return;
-                PrevInv tmp = _preview[from];
-                _preview[from] = _preview[to];
-                _preview[to] = tmp;
+                PageSlot pa = _pages[from.Page], pb = _pages[to.Page];
+                PrevInv src = from.Slot == 0 ? pa.Top : pa.Bottom;
+                PrevInv dst = to.Slot == 0 ? pb.Top : pb.Bottom;
+                if (to.Slot == 0) pb.Top = src; else pb.Bottom = src;
+                if (from.Slot == 0) pa.Top = dst; else pa.Bottom = dst;
             }
-            for (int i = 0; i < _preview.Count; i++) _preview[i].No = i + 1;
+            SyncPreviewFromPages();
+        }
+
+        // 右键删除格子里的票：该格留白，其余位置不变
+        void DeleteSlot(SlotHit hit)
+        {
+            if (hit == null || hit.Inv == null) return;
+            if (hit.Page < 0 || hit.Page >= _pages.Count) return;
+            PageSlot p = _pages[hit.Page];
+            if (_selSpecial)
+            {
+                p.Top = null;
+                p.Bottom = null;
+            }
+            else
+            {
+                if (hit.Slot == 0) p.Top = null; else p.Bottom = null;
+            }
+            SyncPreviewFromPages();
         }
 
         void PageStep(int delta)
@@ -904,19 +978,21 @@ static class Program
                 Location = new Point(Location.X + (e.X - _dragFrom.X), Location.Y + (e.Y - _dragFrom.Y));
                 return;
             }
-            if (_invDragFrom >= 0)
+            if (_dragHit != null)
             {
                 if (!_invDragActive && (Math.Abs(e.X - _dragFrom.X) > 4 || Math.Abs(e.Y - _dragFrom.Y) > 4))
                     _invDragActive = true;
                 if (_invDragActive)
                 {
                     _invDragPoint = e.Location;
+                    _dropHit = SlotAt(e.Location);
                     Invalidate();
                     return;
                 }
             }
             int h = HitTest(e.Location);
-            bool overSlot = _phase == Phase.Ready && SlotAt(e.Location) >= 0;
+            SlotHit sh = _phase == Phase.Ready ? SlotAt(e.Location) : null;
+            bool overSlot = sh != null && sh.Inv != null;
             if (h != _hover || overSlot != (_hoverSlot))
             {
                 _hoverSlot = overSlot;
@@ -941,16 +1017,41 @@ static class Program
             }
         }
 
+        Program.PageRef MakeRef(PrevInv inv)
+        {
+            Program.PageRef pr = new Program.PageRef();
+            if (inv != null)
+            {
+                pr.Path = inv.Path;
+                pr.PageNo = inv.PageNo;
+            }
+            return pr;
+        }
+
         void OnMouseDown(object sender, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Right)
+            {
+                if (_phase == Phase.Ready)
+                {
+                    SlotHit hit = SlotAt(e.Location);
+                    if (hit != null && hit.Inv != null)
+                    {
+                        DeleteSlot(hit);
+                        Invalidate();
+                    }
+                }
+                return;
+            }
             if (e.Button != MouseButtons.Left) return;
             _dragFrom = e.Location;
             if (_phase == Phase.Ready)
             {
-                int inv = SlotAt(e.Location);
-                if (inv >= 0)
+                SlotHit hit = SlotAt(e.Location);
+                if (hit != null && hit.Inv != null)
                 {
-                    _invDragFrom = inv;
+                    _dragHit = hit;
+                    _dropHit = null;
                     _invDragActive = false;
                     _invDragPoint = e.Location;
                     return;
@@ -966,16 +1067,17 @@ static class Program
         void OnMouseUp(object sender, MouseEventArgs e)
         {
             if (_dragging) { _dragging = false; return; }
-            if (_invDragFrom >= 0)
+            if (_dragHit != null)
             {
-                int from = _invDragFrom;
+                SlotHit from = _dragHit;
                 bool active = _invDragActive;
-                _invDragFrom = -1;
+                _dragHit = null;
+                _dropHit = null;
                 _invDragActive = false;
                 if (active)
                 {
-                    int to = SlotAt(e.Location);
-                    if (to != -2 && to != from) MoveInv(from, to);
+                    SlotHit to = SlotAt(e.Location);
+                    if (to != null) ApplyMove(from, to);
                     Invalidate();
                     return;
                 }
@@ -1001,6 +1103,7 @@ static class Program
             {
                 _selSpecial = special;
                 _pageOffset = 0;
+                RebuildPages();
                 Invalidate();
             }
         }
@@ -1046,28 +1149,25 @@ static class Program
 
             try
             {
-                // 按预览里的当前顺序拼版（支持拖拽调换后的自定义排布）
-                List<Program.PageRef> order = new List<Program.PageRef>();
-                foreach (PrevInv inv in _preview)
+                // 按预览里的格子布局拼版（支持拖拽调换、留白、删除后的自定义排布）
+                List<Program.PageRef> slots = new List<Program.PageRef>();
+                foreach (PageSlot pg in _pages)
                 {
-                    Program.PageRef pr = new Program.PageRef();
-                    pr.Path = inv.Path;
-                    pr.PageNo = inv.PageNo;
-                    order.Add(pr);
+                    slots.Add(MakeRef(pg.Top));
+                    slots.Add(MakeRef(pg.Bottom));
                 }
                 int invoiceCount = 0, outPages = 0;
-                byte[] bytes = Program.BuildPages(order, special, ref invoiceCount, ref outPages);
+                byte[] bytes = Program.BuildLayout(slots, ref invoiceCount, ref outPages);
 
                 if (bytes.Length < 2000)
                     throw new Exception("生成结果仅 " + bytes.Length + " 字节，已阻止写入。");
 
-                int expectPages = special ? invoiceCount : (invoiceCount + 1) / 2;
                 using (PdfReader v = new PdfReader(bytes))
                 {
                     int n = v.NumberOfPages;
                     v.Close();
-                    if (n != expectPages)
-                        throw new Exception("自校验失败：预期 " + expectPages + " 页，实际 " + n + " 页。");
+                    if (n != outPages)
+                        throw new Exception("自校验失败：预期 " + outPages + " 页，实际 " + n + " 页。");
                 }
 
                 string dir = Path.GetDirectoryName(Path.GetFullPath(_files[0]));
@@ -1116,7 +1216,7 @@ static class Program
 
             if (_phase != Phase.Busy) DrawFooter(g);
 
-            if (_invDragActive && _invDragFrom >= 0) DrawDragGhost(g);
+            if (_invDragActive && _dragHit != null) DrawDragGhost(g);
 
             DrawTip(g);   // 最上层
         }
@@ -1335,7 +1435,7 @@ static class Program
             string hint;
             if (_phase == Phase.Empty) hint = "添加文件后才能选择发票类型";
             else if (_phase == Phase.Fail) hint = "按 Esc 或点取消关闭";
-            else hint = "点卡片选模式，Enter 生成";
+            else hint = "拖拽调换 · 右键删除 · Enter 生成";
 
             using (var f = new Font("微软雅黑", 8.25f))
             using (var b = new SolidBrush(Skin.TextFaint))
@@ -1409,7 +1509,7 @@ static class Program
             using (var b = new SolidBrush(Skin.TextStrong))
                 g.DrawString("拼版预览", f, b, x0, 18f);
 
-            if (_phase == Phase.Empty || _preview.Count == 0)
+            if (_phase == Phase.Empty || _pages.Count == 0 || _preview.Count == 0)
             {
                 using (var f = new Font("微软雅黑", 8.25f))
                 using (var b = new SolidBrush(Skin.TextFaint))
@@ -1423,7 +1523,7 @@ static class Program
 
             bool special = _selSpecial;   // 点击卡片选中后预览对应版式
             int invCount = _preview.Count;
-            int pages = special ? invCount : (invCount + 1) / 2;
+            int pages = _pages.Count;
 
             // 模式标签：紧跟标题右侧（不再占用右上角图标区）
             float titleW;
@@ -1496,40 +1596,46 @@ static class Program
                 int row = i / 3, col = i % 3;
                 float sx = sx0 + col * (tw + gapX);
                 float sy = sy0 + row * (th + capH + gapY);
-                int topIdx, botIdx;
-                if (special)
+                DrawThumb(g, new RectangleF(sx, sy, tw, th), p - 1, p);
+
+                // 拖拽中：悬停在可放置的格子上时高亮提示
+                if (_invDragActive && _dropHit != null && _dropHit.Page == p - 1 && !SameSlot(_dropHit, _dragHit))
                 {
-                    topIdx = p - 1;
-                    botIdx = p - 1;
+                    Draw.Fill(g, _dropHit.Rect, 3f, Color.FromArgb(60, 47, 107, 255));
+                    Draw.Stroke(g, _dropHit.Rect, 3f, Skin.Accent, 2.5f);
                 }
-                else
-                {
-                    topIdx = (p - 1) * 2;
-                    botIdx = (topIdx + 1 < invCount) ? topIdx + 1 : -1;
-                }
-                DrawThumb(g, new RectangleF(sx, sy, tw, th), topIdx, botIdx, p);
             }
         }
 
-        void DrawThumb(Graphics g, RectangleF rc, int topIdx, int botIdx, int pageNo)
+        static bool SameSlot(SlotHit a, SlotHit b)
+        {
+            return a != null && b != null && a.Page == b.Page && a.Slot == b.Slot;
+        }
+
+        void DrawThumb(Graphics g, RectangleF rc, int pageIdx, int pageNo)
         {
             Draw.Fill(g, rc, 3f, Color.White);
             Draw.Stroke(g, rc, 3f, Skin.CardLine, 1f);
 
+            PageSlot pg = _pages[pageIdx];
             float pad = 5f, mid = rc.Y + rc.Height / 2f;
             float slotH = (rc.Height - pad * 2f - 8f) / 2f;
             RectangleF s1 = new RectangleF(rc.X + pad, rc.Y + pad, rc.Width - pad * 2f, slotH);
             RectangleF s2 = new RectangleF(rc.X + pad, rc.Bottom - pad - slotH, rc.Width - pad * 2f, slotH);
             SlotHit h1 = new SlotHit();
             h1.Rect = s1;
-            h1.Inv = topIdx;
+            h1.Page = pageIdx;
+            h1.Slot = 0;
+            h1.Inv = pg.Top;
             _slotHits.Add(h1);
             SlotHit h2 = new SlotHit();
             h2.Rect = s2;
-            h2.Inv = botIdx;
+            h2.Page = pageIdx;
+            h2.Slot = 1;
+            h2.Inv = pg.Bottom;
             _slotHits.Add(h2);
-            DrawSlot(g, s1, topIdx >= 0 ? _preview[topIdx] : null);
-            DrawSlot(g, s2, botIdx >= 0 ? _preview[botIdx] : null);
+            DrawSlot(g, s1, pg.Top);
+            DrawSlot(g, s2, pg.Bottom);
 
             using (var pen = new Pen(Color.FromArgb(190, 198, 214), 0.8f))
             {
@@ -1547,18 +1653,28 @@ static class Program
             }
         }
 
-        // 拖拽中的半透明幽灵
+        // 拖拽中的半透明幽灵 + 操作提示（松开即消失）
         void DrawDragGhost(Graphics g)
         {
-            if (_invDragFrom < 0 || _invDragFrom >= _preview.Count) return;
-            RectangleF rc = new RectangleF(_invDragPoint.X - 36f, _invDragPoint.Y - 18f, 72f, 36f);
+            if (_dragHit == null || _dragHit.Inv == null) return;
+            string hint;
+            if (_dropHit == null || SameSlot(_dropHit, _dragHit)) hint = "拖到其他格子";
+            else if (_dropHit.Inv == null) hint = "松开放到这里";
+            else hint = "松开交换位置";
+
+            RectangleF rc = new RectangleF(_invDragPoint.X - 46f, _invDragPoint.Y - 22f, 92f, 44f);
             using (GraphicsPath p = Draw.RoundRect(rc, 6f))
-            using (var b = new SolidBrush(Color.FromArgb(190, 47, 107, 255)))
+            using (var b = new SolidBrush(Color.FromArgb(205, 47, 107, 255)))
                 g.FillPath(b, p);
             using (var f = new Font("微软雅黑", 8.5f, FontStyle.Bold))
             using (var b = new SolidBrush(Color.White))
             using (var sf = Center())
-                g.DrawString("票 " + _preview[_invDragFrom].No, f, b, rc, sf);
+            {
+                g.DrawString("票 " + _dragHit.Inv.No, f, b,
+                    new RectangleF(rc.X, rc.Y + 3f, rc.Width, 18f), sf);
+                g.DrawString(hint, f, b,
+                    new RectangleF(rc.X, rc.Y + 21f, rc.Width, 18f), sf);
+            }
         }
 
         void DrawSlot(Graphics g, RectangleF rc, PrevInv inv)
@@ -2205,8 +2321,27 @@ static class Program
         return BuildPages(refs, special, ref invoiceCount, ref outPages);
     }
 
-    // 按给定页顺序拼版（界面预览里拖拽调换后的顺序走这里）
+    // 按给定页顺序拼版（命令行 / 默认路径：按顺序两两配对或专票上下同票）
     internal static byte[] BuildPages(List<PageRef> order, bool special, ref int invoiceCount, ref int outPages)
+    {
+        List<PageRef> slots = new List<PageRef>();
+        if (special)
+        {
+            foreach (PageRef pr in order) { slots.Add(pr); slots.Add(pr); }
+        }
+        else
+        {
+            for (int i = 0; i < order.Count; i += 2)
+            {
+                slots.Add(order[i]);
+                slots.Add(i + 1 < order.Count ? order[i + 1] : null);
+            }
+        }
+        return BuildLayout(slots, ref invoiceCount, ref outPages);
+    }
+
+    // 按格子拼版：slots 按「第1页上, 第1页下, 第2页上, 第2页下...」排列；元素为 null（或 Path 为空）表示该格留白
+    internal static byte[] BuildLayout(List<PageRef> slots, ref int invoiceCount, ref int outPages)
     {
         float pageW = iText.PageSize.A4.Width;
         float pageH = iText.PageSize.A4.Height;
@@ -2220,65 +2355,67 @@ static class Program
         doc.Open();
 
         var readers = new List<PdfReader>();
-        var pages = new List<SrcPage>();
+        var byPath = new Dictionary<string, PdfReader>(StringComparer.OrdinalIgnoreCase);
         Exception closeErr = null;
+        bool closed = false;
         try
         {
-            var byPath = new Dictionary<string, PdfReader>(StringComparer.OrdinalIgnoreCase);
-            foreach (PageRef pr in order)
+            for (int i = 0; i < slots.Count; i += 2)
             {
-                PdfReader r;
-                if (!byPath.TryGetValue(pr.Path, out r))
+                SrcPage spTop = LoadPage(byPath, readers, slots[i]);
+                SrcPage spBot = (i + 1 < slots.Count) ? LoadPage(byPath, readers, slots[i + 1]) : null;
+                if (spTop == null && spBot == null) continue;   // 整页都留白 → 不输出这一页
+                if (outPages > 0) doc.NewPage();
+                PdfContentByte cb = writer.DirectContent;
+                if (spTop != null)
                 {
-                    r = new PdfReader(pr.Path);
-                    byPath[pr.Path] = r;
-                    readers.Add(r);
+                    PlaceInBand(cb, writer, spTop, pageW, margin + bandH + gap, margin, bandH);
+                    invoiceCount++;
                 }
-                SrcPage sp = AnalyzePage(r, pr.PageNo);
-                if (sp != null) pages.Add(sp);
+                if (spBot != null)
+                {
+                    PlaceInBand(cb, writer, spBot, pageW, margin, margin, bandH);
+                    invoiceCount++;
+                }
+                DrawCutLine(cb, pageW, margin, bandH, gap);
+                outPages++;
             }
-            invoiceCount = pages.Count;
-            if (invoiceCount == 0) throw new Exception("源文件没有可用的页面。");
-
-            if (special)
+            if (outPages == 0)
             {
-                for (int i = 0; i < pages.Count; i++)
-                {
-                    if (outPages > 0) doc.NewPage();
-                    PdfContentByte cb = writer.DirectContent;
-                    PlaceInBand(cb, writer, pages[i], pageW, margin + bandH + gap, margin, bandH);
-                    PlaceInBand(cb, writer, pages[i], pageW, margin, margin, bandH);
-                    DrawCutLine(cb, pageW, margin, bandH, gap);
-                    outPages++;
-                }
-            }
-            else
-            {
-                for (int i = 0; i < pages.Count; i += 2)
-                {
-                    if (outPages > 0) doc.NewPage();
-                    PdfContentByte cb = writer.DirectContent;
-                    PlaceInBand(cb, writer, pages[i], pageW, margin + bandH + gap, margin, bandH);
-                    if (i + 1 < pages.Count)
-                        PlaceInBand(cb, writer, pages[i + 1], pageW, margin, margin, bandH);
-                    DrawCutLine(cb, pageW, margin, bandH, gap);
-                    outPages++;
-                }
+                try { doc.Close(); } catch { }
+                closed = true;
+                throw new Exception("没有可输出的发票页面。");
             }
         }
         finally
         {
-            try { doc.Close(); }
-            catch (Exception ex) { closeErr = ex; }
+            if (!closed)
+            {
+                try { doc.Close(); }
+                catch (Exception ex) { closeErr = ex; }
+            }
             foreach (PdfReader r in readers) { try { r.Close(); } catch { } }
         }
 
         if (closeErr != null)
             throw new Exception("写入 PDF 时出错（writer 关闭阶段）：" + closeErr.Message, closeErr);
         if (outPages == 0)
-            throw new Exception("源文件没有可用的页面。");
+            throw new Exception("没有可输出的发票页面。");
 
         return ms.ToArray();
+    }
+
+    static SrcPage LoadPage(Dictionary<string, PdfReader> byPath, List<PdfReader> readers, PageRef pr)
+    {
+        if (pr == null || string.IsNullOrEmpty(pr.Path)) return null;
+        PdfReader r;
+        if (!byPath.TryGetValue(pr.Path, out r))
+        {
+            r = new PdfReader(pr.Path);
+            byPath[pr.Path] = r;
+            readers.Add(r);
+        }
+        return AnalyzePage(r, pr.PageNo);
     }
 
     static void PlaceInBand(PdfContentByte cb, PdfWriter writer, SrcPage src,
