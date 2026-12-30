@@ -19,11 +19,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 using iText = iTextSharp.text;             // 用别名避免与 System.Drawing.Font 等类型冲突
 using iTextSharp.text.pdf;
@@ -31,7 +35,7 @@ using iParsing = iTextSharp.text.pdf.parser;   // 别名避免 Path 与 System.I
 
 static class Program
 {
-    const string Ver = "v17";
+    const string Ver = "v18";
 
     [STAThread]
     static int Main(string[] args)
@@ -93,8 +97,25 @@ static class Program
     }
 
     // ===================== 交互模式（双击 / 拖放） =====================
+    const string MutexName = "Local\\InvoiceMerge_SingleInstance_v1";
+    const string PipeName = "InvoiceMerge_Pipe_v1";
+
     static int RunUi(string[] args)
     {
+        // 单实例：把多个文件一起拖到 exe 图标上时，Windows 会给每个文件各启动一个进程。
+        // 这里只让第一个进程开窗口，其余进程把路径通过命名管道交给它后直接退出，避免开出多个窗口。
+        bool createdNew;
+        Mutex mutex = null;
+        try { mutex = new Mutex(true, MutexName, out createdNew); }
+        catch { createdNew = true; }
+        if (!createdNew)
+        {
+            if (ForwardArgs(args)) return 0;
+            // 转发失败（旧窗口刚好退出等）：尝试重新抢锁后自己开窗口
+            try { mutex = new Mutex(true, MutexName, out createdNew); }
+            catch { }
+        }
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
@@ -120,9 +141,74 @@ static class Program
 
         using (var form = new PickForm(files))
         {
+            form.Shown += delegate { StartPipeServer(form); };
             form.ShowDialog();
             return form.ExitCode;
         }
+    }
+
+    // 把本次启动收到的路径发给已存在的窗口；成功返回 true
+    static bool ForwardArgs(string[] args)
+    {
+        for (int attempt = 0; attempt < 30; attempt++)
+        {
+            try
+            {
+                using (var cli = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
+                {
+                    cli.Connect(200);
+                    using (var sw = new StreamWriter(cli, new UTF8Encoding(false)))
+                    {
+                        foreach (string a in args)
+                        {
+                            if (string.IsNullOrWhiteSpace(a)) continue;
+                            sw.WriteLine(a.Trim().Trim('"'));
+                        }
+                        sw.Flush();
+                    }
+                    return true;
+                }
+            }
+            catch { Thread.Sleep(100); }
+        }
+        return false;
+    }
+
+    // 首个窗口在后台监听管道：收到后续进程转发来的路径就合并到当前窗口
+    static void StartPipeServer(PickForm form)
+    {
+        var t = new Thread(delegate()
+        {
+            while (true)
+            {
+                try
+                {
+                    using (var srv = new NamedPipeServerStream(PipeName, PipeDirection.In, 4, PipeTransmissionMode.Byte, PipeOptions.None))
+                    {
+                        srv.WaitForConnection();
+                        var lines = new List<string>();
+                        using (var sr = new StreamReader(srv, Encoding.UTF8))
+                        {
+                            string line;
+                            while ((line = sr.ReadLine()) != null)
+                            {
+                                line = line.Trim();
+                                if (line.Length > 0) lines.Add(line);
+                            }
+                        }
+                        if (form != null && !form.IsDisposed)
+                        {
+                            string[] arr = lines.ToArray();
+                            try { form.BeginInvoke((Action)(delegate { form.AddExternalFiles(arr); })); }
+                            catch { }
+                        }
+                    }
+                }
+                catch { Thread.Sleep(200); }
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
     }
 
     // 展开拖入的内容：文件夹自动取其中的 PDF；其余原样保留（后续统一做存在性过滤）
@@ -455,9 +541,9 @@ static class Program
     {
         enum Phase { Empty, Ready, Busy, Fail }
 
-        // 布局常量（ClientSize 648 x 384 = 左侧操作区 408 + 右侧预览区 240）
-        const int CW = 408, CH = 384, PadX = 20;
-        const int PreviewW = 240;
+        // 布局常量（ClientSize 720 x 420 = 左侧操作区 300 + 右侧预览区 420）
+        const int CW = 300, CH = 420, PadX = 20;
+        const int PreviewW = 420;
         const int TotalW = CW + PreviewW;
         const int CardW = CW - PadX * 2;
         const int CardH = 62;
@@ -467,31 +553,37 @@ static class Program
         readonly Rectangle _rcClose = new Rectangle(TotalW - PadX - 24, 16, 24, 24);
         readonly Rectangle _rcGit = new Rectangle(TotalW - PadX - 56, 16, 24, 24);
         readonly Rectangle _rcQuick = new Rectangle(TotalW - PadX - 88, 16, 24, 24);
-        readonly Rectangle _rcDrop = new Rectangle(PadX, 66, CW - PadX * 2, 113);
-        readonly Rectangle _rcBar = new Rectangle(PadX, 66, CW - PadX * 2, 44);
-        readonly Rectangle _rcCard1 = new Rectangle(PadX, 193, CardW, CardH);
-        readonly Rectangle _rcCard2 = new Rectangle(PadX, 265, CardW, CardH);
-        readonly Rectangle _rcCancel = new Rectangle(CW - PadX - 74, 340, 74, 28);
+        readonly Rectangle _rcDrop = new Rectangle(PadX, 20, CardW, 96);
+        readonly Rectangle _rcClear = new Rectangle(PadX + CardW - 46, 28, 34, 18);
+        readonly Rectangle _rcCard1 = new Rectangle(PadX, 132, CardW, CardH);
+        readonly Rectangle _rcCard2 = new Rectangle(PadX, 206, CardW, CardH);
+        readonly Rectangle _rcCancel = new Rectangle(CW - PadX - 74, CH - 48, 74, 28);
+        readonly Rectangle _rcPrev = new Rectangle(TotalW - PadX - 104, 42, 24, 22);
+        readonly Rectangle _rcRange = new Rectangle(TotalW - PadX - 72, 42, 56, 22);
+        readonly Rectangle _rcNext = new Rectangle(TotalW - PadX - 24, 42, 24, 22);
         readonly Rectangle _rcTip = new Rectangle(TotalW - PadX - 244, 48, 244, 52);
         readonly Rectangle _rcTipHit = new Rectangle(TotalW - PadX - 244, 40, 244, 60);
 
-        // 预览用的发票条目（页号 + 来源文件名）
+        // 预览用的发票条目（页号 + 来源文件名 + 识别出的类型/金额）
         class PrevInv
         {
             public int No;
             public string Name;
+            public int Type;        // 0 未识别 / 1 普通发票 / 2 专用发票
+            public string Amount;   // 如 "50.00"，未识别为 null
         }
 
         Phase _phase = Phase.Empty;
         List<string> _files = new List<string>();
         List<PrevInv> _preview = new List<PrevInv>();
+        int _pageOffset;            // 预览翻页起点（每屏 6 页）
         int _skipped;
-        int _hover;                 // 0 无 / 1 投放区 / 2 卡1 / 3 卡2 / 4 取消 / 5 关闭 / 6 GitHub / 7 Quicker
+        int _hover;                 // 0 无 / 1 投放区 / 2 卡1 / 3 卡2 / 4 取消 / 5 关闭 / 6 GitHub / 7 Quicker / 8 清空 / 9 上一屏 / 10 下一屏
         bool _dragOver;
         bool _dragging;
         int _tipKind;               // 气泡当前显示：0 无 / 1 GitHub / 2 Quicker
         int _tipWant;               // 计时中的目标气泡
-        readonly Timer _tipTimer = new Timer();
+        readonly System.Windows.Forms.Timer _tipTimer = new System.Windows.Forms.Timer();
         Point _dragFrom;
         string _failText = "";
         public int ExitCode = 0;
@@ -526,6 +618,7 @@ static class Program
             MouseDown += OnMouseDown;
             MouseMove += OnMouseMove;
             MouseUp += OnMouseUp;
+            MouseWheel += OnMouseWheel;
             MouseLeave += delegate { _hover = 0; HideTip(); Invalidate(); };
             DragEnter += OnDragEnter;
             DragLeave += delegate { _dragOver = false; Invalidate(); };
@@ -570,13 +663,14 @@ static class Program
         {
             _files = files;
             _skipped = skipped;
+            _pageOffset = 0;
             RefreshPreview();
             _phase = _files.Count > 0 ? Phase.Ready : Phase.Empty;
             _failText = "";
             Invalidate();
         }
 
-        // 扫描输入文件，生成预览用的发票页清单（与 Build 的空白页规则一致）
+        // 扫描输入文件，生成预览用的发票页清单（与 Build 的空白页规则一致），并识别类型与金额
         void RefreshPreview()
         {
             _preview = new List<PrevInv>();
@@ -593,6 +687,9 @@ static class Program
                         PrevInv inv = new PrevInv();
                         inv.No = _preview.Count + 1;
                         inv.Name = r.NumberOfPages > 1 ? baseName + " #" + p : baseName;
+                        Program.InvInfo info = Program.ExtractInfo(r, p);
+                        inv.Type = info.Type;
+                        inv.Amount = info.Amount;
                         _preview.Add(inv);
                     }
                 }
@@ -603,6 +700,7 @@ static class Program
 
         void AddPaths(string[] paths)
         {
+            if (_phase == Phase.Busy) return;
             var raw = new List<string>();
             foreach (string p in paths)
             {
@@ -622,8 +720,40 @@ static class Program
             int before = raw.Count;
             List<string> ok = Program.ResolveInputPaths(raw.ToArray());
             int skipped = Math.Max(0, before - ok.Count);
-            if (ok.Count > 0) SetFiles(ok, skipped);
-            else SetFiles(_files, _skipped + skipped);   // 全是无效文件：保留原有选择
+            if (ok.Count == 0)
+            {
+                if (skipped > 0) SetFiles(_files, _skipped + skipped);   // 全是无效文件：保留原有选择
+                return;
+            }
+
+            // 追加到已有列表（按完整路径去重）
+            List<string> merged = new List<string>(_files);
+            foreach (string f in ok)
+            {
+                string full = Path.GetFullPath(f);
+                bool dup = false;
+                foreach (string e in merged)
+                {
+                    if (string.Equals(Path.GetFullPath(e), full, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                }
+                if (!dup) merged.Add(f);
+            }
+            SetFiles(merged, skipped);
+        }
+
+        // 其它进程（多文件拖到 exe 图标）转发过来的路径
+        public void AddExternalFiles(string[] paths)
+        {
+            if (IsDisposed) return;
+            AddPaths(paths);
+            try { Activate(); } catch { }
+            Invalidate();
+        }
+
+        void ClearFiles()
+        {
+            if (_phase == Phase.Busy) return;
+            SetFiles(new List<string>(), 0);
         }
 
         void PickFiles()
@@ -644,12 +774,45 @@ static class Program
             if (_rcClose.Contains(pt)) return 5;
             if (_rcGit.Contains(pt) || (_tipKind == 1 && _rcTipHit.Contains(pt))) return 6;
             if (_rcQuick.Contains(pt) || (_tipKind == 2 && _rcTipHit.Contains(pt))) return 7;
-            if (_phase == Phase.Empty && _rcDrop.Contains(pt)) return 1;
-            if (_rcBar.Contains(pt) && _phase == Phase.Ready) return 1;
-            if (_rcCard1.Contains(pt) && _phase == Phase.Ready) return 2;
-            if (_rcCard2.Contains(pt) && _phase == Phase.Ready) return 3;
+            if (_phase == Phase.Ready)
+            {
+                if (_rcClear.Contains(pt)) return 8;
+                if (_rcDrop.Contains(pt)) return 1;
+                if (_rcCard1.Contains(pt)) return 2;
+                if (_rcCard2.Contains(pt)) return 3;
+                if (PreviewPages() > 6)
+                {
+                    if (_rcPrev.Contains(pt)) return 9;
+                    if (_rcNext.Contains(pt)) return 10;
+                }
+            }
+            else if (_phase == Phase.Empty && _rcDrop.Contains(pt)) return 1;
             if (_rcCancel.Contains(pt) && _phase != Phase.Busy) return 4;
             return 0;
+        }
+
+        // 当前版式下的输出页数
+        int PreviewPages()
+        {
+            if (_preview.Count == 0) return 0;
+            return _hover == 2 ? _preview.Count : (_preview.Count + 1) / 2;
+        }
+
+        void PageStep(int delta)
+        {
+            int pages = PreviewPages();
+            if (pages <= 6) return;
+            int maxOff = ((pages + 5) / 6 - 1) * 6;
+            int off = _pageOffset + delta;
+            if (off < 0) off = 0;
+            if (off > maxOff) off = maxOff;
+            if (off != _pageOffset) { _pageOffset = off; Invalidate(); }
+        }
+
+        void OnMouseWheel(object sender, MouseEventArgs e)
+        {
+            if (_phase != Phase.Ready) return;
+            PageStep(e.Delta > 0 ? -3 : 3);
         }
 
         void HideTip()
@@ -724,6 +887,9 @@ static class Program
             if (h == 7) { HideTip(); OpenQuicker(); return; }
             if (h == 4) { Close(); return; }
             if (h == 1) { PickFiles(); return; }
+            if (h == 8) { ClearFiles(); return; }
+            if (h == 9) { PageStep(-3); return; }
+            if (h == 10) { PageStep(3); return; }
             if (h == 2) { Run(true); return; }
             if (h == 3) { Run(false); return; }
         }
@@ -830,12 +996,6 @@ static class Program
 
         void DrawHeader(Graphics g)
         {
-            Draw.AppIcon(g, new RectangleF(PadX, 18, 34, 34));
-
-            using (var f = new Font("微软雅黑", 11.5f, FontStyle.Bold))
-            using (var b = new SolidBrush(Skin.TextStrong))
-                g.DrawString("发票拼版", f, b, PadX + 44, 24f);
-
             // GitHub 图标
             bool ghot = _hover == 6;
             if (ghot) Draw.Fill(g, _rcGit, 6f, Skin.GhHoverBg);
@@ -860,77 +1020,134 @@ static class Program
             }
         }
 
-        void DrawEmpty(Graphics g)
+        // 左侧投放区（空状态与已选状态共用同一块）
+        void DrawDropZone(Graphics g)
         {
             bool hot = _dragOver || _hover == 1;
             Draw.Fill(g, _rcDrop, 10f, hot ? Color.FromArgb(243, 247, 255) : Skin.DropFill);
-
             using (GraphicsPath p = Draw.RoundRect(_rcDrop, 10f))
             using (var pen = new Pen(hot ? Skin.Accent : Skin.DropLine, 1.5f))
             {
                 pen.DashStyle = DashStyle.Custom;
-                pen.DashPattern = new float[] { 2.2f, 1.8f };   // 乘线宽 1.5 → 视觉 3.3/2.7
+                pen.DashPattern = new float[] { 2.2f, 1.8f };
                 g.DrawPath(pen, p);
             }
 
-            Draw.Inbox(g, new RectangleF(CW / 2f - 14f, _rcDrop.Y + 20f, 28f, 28f), Skin.Accent);
+            if (_phase == Phase.Empty)
+            {
+                Draw.Inbox(g, new RectangleF(CW / 2f - 12f, _rcDrop.Y + 10f, 24f, 24f), Skin.Accent);
+                using (var f = new Font("微软雅黑", 9.5f, FontStyle.Bold))
+                using (var b = new SolidBrush(Skin.AccentDeep))
+                {
+                    StringFormat sf = Center();
+                    g.DrawString(_dragOver ? "松开即可添加" : "拖入发票 PDF，或点击选择", f, b,
+                        new RectangleF(_rcDrop.X, _rcDrop.Y + 40f, _rcDrop.Width, 20f), sf);
+                }
+                using (var f = new Font("微软雅黑", 8f))
+                using (var b = new SolidBrush(Skin.TextMuted))
+                {
+                    StringFormat sf = Center();
+                    g.DrawString("支持多选，也可以直接拖整个文件夹", f, b,
+                        new RectangleF(_rcDrop.X, _rcDrop.Y + 62f, _rcDrop.Width, 18f), sf);
+                }
+                return;
+            }
 
-            using (var f = new Font("微软雅黑", 9.75f, FontStyle.Bold))
+            Draw.PdfIcon(g, new RectangleF(_rcDrop.X + 14, _rcDrop.Y + 22, 18, 18), Skin.Accent);
+            using (var f = new Font("微软雅黑", 9.25f, FontStyle.Bold))
             using (var b = new SolidBrush(Skin.AccentDeep))
-            {
-                StringFormat sf = Center();
-                g.DrawString(_dragOver ? "松开即可添加" : "拖入发票 PDF，或点击选择", f, b,
-                    new RectangleF(_rcDrop.X, _rcDrop.Y + 56f, _rcDrop.Width, 20f), sf);
-            }
-            using (var f = new Font("微软雅黑", 8.25f))
+                g.DrawString("拖入 PDF 可继续添加", f, b, _rcDrop.X + 42, _rcDrop.Y + 18f);
+            using (var f = new Font("微软雅黑", 8f))
             using (var b = new SolidBrush(Skin.TextMuted))
+                g.DrawString("或点击选择文件", f, b, _rcDrop.X + 42, _rcDrop.Y + 42f);
+
+            bool chot = _hover == 8;
+            using (var f = new Font("微软雅黑", 8f))
+            using (var b = new SolidBrush(chot ? Skin.Accent : Skin.TextMuted))
             {
                 StringFormat sf = Center();
-                g.DrawString("支持多选，也可以直接拖整个文件夹", f, b,
-                    new RectangleF(_rcDrop.X, _rcDrop.Y + 78f, _rcDrop.Width, 20f), sf);
+                g.DrawString("清空", f, b, _rcClear, sf);
             }
+        }
 
-            DrawCard(g, _rcCard1, true, false, 1, "专用发票", "每张票上下复制两份，一张票一页");
-            DrawCard(g, _rcCard2, false, false, 2, "普通发票", "按顺序两两配对，一页放两张票");
+        void DrawEmpty(Graphics g)
+        {
+            DrawDropZone(g);
+            DrawCard(g, _rcCard1, true, false, 1, "专用发票", "一票一页，上下同票");
+            DrawCard(g, _rcCard2, false, false, 2, "普通发票", "两两配对，一页两张");
         }
 
         void DrawReady(Graphics g)
         {
-            // 状态条
-            bool hot = _hover == 1 || _dragOver;
-            Draw.Fill(g, _rcBar, 8f, Skin.BarFill);
-            Draw.Stroke(g, _rcBar, 8f, hot ? Skin.Accent : Skin.BarLine, 1f);
+            DrawDropZone(g);
 
-            Draw.PdfIcon(g, new RectangleF(_rcBar.X + 12, _rcBar.Y + 14, 16, 16), Skin.Accent);
+            // 识别结果：类型 + 合计金额
+            int nSpecial = 0, nNormal = 0;
+            decimal total = 0m;
+            bool hasAmt = false;
+            foreach (PrevInv inv in _preview)
+            {
+                if (inv.Type == 2) nSpecial++;
+                else if (inv.Type == 1) nNormal++;
+                if (inv.Amount != null)
+                {
+                    decimal v;
+                    if (decimal.TryParse(inv.Amount, NumberStyles.Number, CultureInfo.InvariantCulture, out v))
+                    {
+                        total += v;
+                        hasAmt = true;
+                    }
+                }
+            }
+            int nUnknown = _preview.Count - nSpecial - nNormal;
 
-            string summary = SummaryLine();
-            using (var f = new Font("微软雅黑", 8.5f))
-            using (var b = new SolidBrush(Skin.AccentDeep))
+            string recog;
+            Color rcColor;
+            if (nSpecial + nNormal == 0)
+            {
+                recog = "未识别到发票类型，请手动选择";
+                rcColor = Skin.TextFaint;
+            }
+            else if (nSpecial > 0 && nNormal > 0)
+            {
+                recog = "含专票 " + nSpecial + " 张、普票 " + nNormal + " 张，建议分开拼版";
+                rcColor = Color.FromArgb(180, 120, 40);
+            }
+            else if (nNormal > 0)
+            {
+                recog = "识别：普通发票 " + nNormal + " 张";
+                rcColor = Skin.TextBody;
+            }
+            else
+            {
+                recog = "识别：专用发票 " + nSpecial + " 张";
+                rcColor = Skin.TextBody;
+            }
+            if (nUnknown > 0 && nSpecial + nNormal > 0) recog += "（" + nUnknown + " 张未识别）";
+
+            using (var f = new Font("微软雅黑", 8.25f))
+            using (var b = new SolidBrush(rcColor))
             using (var sf = new StringFormat())
             {
                 sf.Trimming = StringTrimming.EllipsisCharacter;
                 sf.FormatFlags = StringFormatFlags.NoWrap;
-                sf.LineAlignment = StringAlignment.Center;
-                g.DrawString(summary, f, b, new RectangleF(_rcBar.X + 36, _rcBar.Y + 13f, _rcBar.Width - 96, 18f), sf);
+                g.DrawString(recog, f, b, new RectangleF(PadX, 284f, CardW, 18f), sf);
+            }
+            if (hasAmt)
+            {
+                using (var f = new Font("微软雅黑", 9.5f, FontStyle.Bold))
+                using (var b = new SolidBrush(Skin.AccentDeep))
+                    g.DrawString("合计 ¥" + total.ToString("0.00", CultureInfo.InvariantCulture), f, b, PadX, 304f);
+            }
+            if (_skipped > 0)
+            {
+                using (var f = new Font("微软雅黑", 8f))
+                using (var b = new SolidBrush(Color.FromArgb(180, 120, 40)))
+                    g.DrawString("已跳过 " + _skipped + " 个（成品文件或非 PDF）", f, b, PadX, 336f);
             }
 
-            using (var f = new Font("微软雅黑", 8.25f))
-            using (var b = new SolidBrush(hot ? Skin.Accent : Color.FromArgb(120, 140, 190)))
-                g.DrawString("更换", f, b, new RectangleF(_rcBar.Right - 48, _rcBar.Y + 15f, 36, 18f));
-
-            using (var f = new Font("微软雅黑", 9.5f, FontStyle.Bold))
-            using (var b = new SolidBrush(Skin.TextStrong))
-                g.DrawString("请选择发票类型", f, b, PadX, 122f);
-
-            string tip = _skipped > 0
-                ? "已跳过 " + _skipped + " 个（成品文件或非 PDF）"
-                : "成品会存到源文件所在文件夹，生成后自动打开";
-            using (var f = new Font("微软雅黑", 8.25f))
-            using (var b = new SolidBrush(_skipped > 0 ? Color.FromArgb(180, 120, 40) : Skin.TextFaint))
-                g.DrawString(tip, f, b, PadX, 146f);
-
-            DrawCard(g, _rcCard1, true, _hover == 2, 1, "专用发票", "每张票上下复制两份，一张票一页");
-            DrawCard(g, _rcCard2, false, _hover == 3, 2, "普通发票", "按顺序两两配对，一页放两张票");
+            DrawCard(g, _rcCard1, true, _hover == 2, 1, "专用发票", "一票一页，上下同票");
+            DrawCard(g, _rcCard2, false, _hover == 3, 2, "普通发票", "两两配对，一页两张");
         }
 
         void DrawCard(Graphics g, Rectangle rc, bool special, bool hot, int index, string title, string desc)
@@ -1006,7 +1223,7 @@ static class Program
 
             using (var f = new Font("微软雅黑", 8.25f))
             using (var b = new SolidBrush(Skin.TextFaint))
-                g.DrawString(hint, f, b, PadX, 346f);
+                g.DrawString(hint, f, b, PadX, 380f);
 
             bool hot = _hover == 4;
             Draw.Fill(g, _rcCancel, 6f, hot ? Skin.HoverTint : Color.White);
@@ -1054,17 +1271,6 @@ static class Program
             return sf;
         }
 
-        string SummaryLine()
-        {
-            var names = new List<string>();
-            int show = Math.Min(_files.Count, 3);
-            for (int i = 0; i < show; i++) names.Add(Path.GetFileName(_files[i]));
-            string s = "共 " + _files.Count + " 个文件";
-            if (names.Count > 0) s += " · " + string.Join("、", names.ToArray());
-            if (_files.Count > show) s += " 等";
-            return s;
-        }
-
         // ---------- 拼版预览（右侧） ----------
         void DrawPreview(Graphics g)
         {
@@ -1072,9 +1278,9 @@ static class Program
                 g.DrawLine(pen, CW + 2f, 16f, CW + 2f, CH - 16f);
 
             float x0 = CW + 20f, w = PreviewW - 40f;
-            using (var f = new Font("微软雅黑", 10f, FontStyle.Bold))
+            using (var f = new Font("微软雅黑", 11.5f, FontStyle.Bold))
             using (var b = new SolidBrush(Skin.TextStrong))
-                g.DrawString("拼版预览", f, b, x0, 66f);
+                g.DrawString("拼版预览", f, b, x0, 18f);
 
             if (_phase == Phase.Empty || _preview.Count == 0)
             {
@@ -1083,7 +1289,7 @@ static class Program
                 {
                     StringFormat sf = Center();
                     g.DrawString(_phase == Phase.Empty ? "添加文件后在这里预览拼版效果" : "没有可用的发票页",
-                        f, b, new RectangleF(x0, 112f, w, 60f), sf);
+                        f, b, new RectangleF(x0, 160f, w, 40f), sf);
                 }
                 return;
             }
@@ -1092,39 +1298,81 @@ static class Program
             int invCount = _preview.Count;
             int pages = special ? invCount : (invCount + 1) / 2;
 
-            using (var f = new Font("微软雅黑", 8.25f))
-            using (var b = new SolidBrush(Skin.AccentDeep))
+            // 模式标签（标题行右端）
+            using (var f = new Font("微软雅黑", 8.25f, FontStyle.Bold))
+            using (var b = new SolidBrush(Skin.Accent))
             using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Near })
-                g.DrawString(special ? "专用发票" : "普通发票", f, b, new RectangleF(x0, 68f, w, 18f), sf);
+                g.DrawString(special ? "专用发票" : "普通发票", f, b, new RectangleF(x0, 22f, w, 18f), sf);
 
-            string sub = invCount + " 张票 → " + pages + " 页 A4";
-            if (pages > 4) sub += "（预览前 4 页）";
+            // 副标题：文件数 · 票数 → 页数
+            string sub = _files.Count + " 个文件 · " + invCount + " 张票 → " + pages + " 页 A4";
             using (var f = new Font("微软雅黑", 8.25f))
             using (var b = new SolidBrush(Skin.TextMuted))
-                g.DrawString(sub, f, b, x0, 88f);
-
-            const float tw = 76f, th = 107f, gapX = 24f, capH = 16f, gapY = 6f;
-            float startY = 114f;
-            int maxShow = Math.Min(pages, 4);
-            for (int i = 0; i < maxShow; i++)
+            using (var sf = new StringFormat())
             {
-                int row = i / 2, col = i % 2;
-                int rowCount = Math.Min(2, maxShow - row * 2);
-                float rowW = rowCount * tw + (rowCount - 1) * gapX;
-                float sx = x0 + (w - rowW) / 2f + col * (tw + gapX);
-                float sy = startY + row * (th + capH + gapY);
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                g.DrawString(sub, f, b, new RectangleF(x0, 44f, _rcPrev.X - x0 - 8f, 18f), sf);
+            }
+
+            // 翻页控件（超过 6 页才显示）
+            if (pages > 6)
+            {
+                int maxOff = ((pages + 5) / 6 - 1) * 6;
+                if (_pageOffset > maxOff) _pageOffset = maxOff;
+                if (_pageOffset < 0) _pageOffset = 0;
+
+                bool hotPrev = _hover == 9, hotNext = _hover == 10;
+                Draw.Fill(g, _rcPrev, 5f, hotPrev ? Skin.HoverTint : Color.White);
+                Draw.Stroke(g, _rcPrev, 5f, hotPrev ? Skin.Accent : Skin.BtnLine, 1f);
+                Draw.Fill(g, _rcNext, 5f, hotNext ? Skin.HoverTint : Color.White);
+                Draw.Stroke(g, _rcNext, 5f, hotNext ? Skin.Accent : Skin.BtnLine, 1f);
+
+                float py = _rcPrev.Y + _rcPrev.Height / 2f;
+                using (var pen = new Pen(_pageOffset > 0 ? Skin.BtnText : Skin.CardDisSub, 1.5f))
+                {
+                    pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                    float pcx = _rcPrev.X + _rcPrev.Width / 2f;
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(pcx + 2.5f, py - 4f), new PointF(pcx - 2f, py), new PointF(pcx + 2.5f, py + 4f)
+                    });
+                    float ncx = _rcNext.X + _rcNext.Width / 2f;
+                    g.DrawLines(pen, new PointF[] {
+                        new PointF(ncx - 2.5f, py - 4f), new PointF(ncx + 2f, py), new PointF(ncx - 2.5f, py + 4f)
+                    });
+                }
+                int shownEnd = Math.Min(pages, _pageOffset + 6);
+                using (var f = new Font("微软雅黑", 8f))
+                using (var b = new SolidBrush(Skin.TextMuted))
+                {
+                    StringFormat sf = Center();
+                    g.DrawString((_pageOffset + 1) + "-" + shownEnd + " / " + pages + " 页", f, b, _rcRange, sf);
+                }
+            }
+
+            const float tw = 96f, th = 136f, gapX = 16f, capH = 14f, gapY = 8f;
+            float gridW = tw * 3f + gapX * 2f;
+            float sx0 = x0 + (w - gridW) / 2f;
+            float sy0 = 84f;
+            for (int i = 0; i < 6; i++)
+            {
+                int p = _pageOffset + i + 1;
+                if (p > pages) break;
+                int row = i / 3, col = i % 3;
+                float sx = sx0 + col * (tw + gapX);
+                float sy = sy0 + row * (th + capH + gapY);
                 PrevInv top, bottom;
                 if (special)
                 {
-                    top = _preview[i];
-                    bottom = _preview[i];
+                    top = _preview[p - 1];
+                    bottom = _preview[p - 1];
                 }
                 else
                 {
-                    top = _preview[i * 2];
-                    bottom = (i * 2 + 1 < invCount) ? _preview[i * 2 + 1] : null;
+                    top = _preview[(p - 1) * 2];
+                    bottom = ((p - 1) * 2 + 1 < invCount) ? _preview[(p - 1) * 2 + 1] : null;
                 }
-                DrawThumb(g, new RectangleF(sx, sy, tw, th), top, bottom, i + 1);
+                DrawThumb(g, new RectangleF(sx, sy, tw, th), top, bottom, p);
             }
         }
 
@@ -1133,8 +1381,8 @@ static class Program
             Draw.Fill(g, rc, 3f, Color.White);
             Draw.Stroke(g, rc, 3f, Skin.CardLine, 1f);
 
-            float pad = 4f, mid = rc.Y + rc.Height / 2f;
-            float slotH = (rc.Height - pad * 2f - 6f) / 2f;
+            float pad = 5f, mid = rc.Y + rc.Height / 2f;
+            float slotH = (rc.Height - pad * 2f - 8f) / 2f;
             RectangleF s1 = new RectangleF(rc.X + pad, rc.Y + pad, rc.Width - pad * 2f, slotH);
             RectangleF s2 = new RectangleF(rc.X + pad, rc.Bottom - pad - slotH, rc.Width - pad * 2f, slotH);
             DrawSlot(g, s1, top);
@@ -1167,7 +1415,7 @@ static class Program
                     pen.DashPattern = new float[] { 2f, 1.8f };
                     g.DrawPath(pen, p);
                 }
-                using (var f = new Font("微软雅黑", 7f))
+                using (var f = new Font("微软雅黑", 7.5f))
                 using (var b = new SolidBrush(Skin.TextFaint))
                 {
                     StringFormat sf = Center();
@@ -1178,16 +1426,22 @@ static class Program
             Draw.Fill(g, rc, 2f, Color.FromArgb(233, 241, 255));
             Draw.Stroke(g, rc, 2f, Color.FromArgb(201, 214, 245), 1f);
 
-            using (var f = new Font("微软雅黑", 7.5f, FontStyle.Bold))
+            string line2 = inv.Amount != null ? "¥" + inv.Amount
+                : (inv.Type == 2 ? "专用发票" : (inv.Type == 1 ? "普通发票" : ""));
+
+            using (var f = new Font("微软雅黑", 8.5f, FontStyle.Bold))
             using (var b = new SolidBrush(Skin.AccentDeep))
-            using (var sf = new StringFormat())
+            using (var sf = Center())
             {
-                sf.Alignment = StringAlignment.Center;
-                sf.LineAlignment = StringAlignment.Center;
-                sf.Trimming = StringTrimming.EllipsisCharacter;
-                sf.FormatFlags = StringFormatFlags.NoWrap;
-                g.DrawString(inv.No + ". " + inv.Name, f, b,
-                    new RectangleF(rc.X + 2f, rc.Y + 1f, rc.Width - 4f, rc.Height - 2f), sf);
+                float textY = line2.Length > 0 ? rc.Y + 6f : rc.Y + (rc.Height - 16f) / 2f;
+                g.DrawString("票 " + inv.No, f, b, new RectangleF(rc.X + 2f, textY, rc.Width - 4f, 16f), sf);
+            }
+            if (line2.Length > 0)
+            {
+                using (var f = new Font("微软雅黑", 8f))
+                using (var b = new SolidBrush(Skin.TextBody))
+                using (var sf = Center())
+                    g.DrawString(line2, f, b, new RectangleF(rc.X + 2f, rc.Y + rc.Height - 22f, rc.Width - 4f, 16f), sf);
             }
         }
     }
@@ -1594,6 +1848,161 @@ static class Program
         }
         return false;
     }
+
+    // ===== 发票信息识别：类型（专票/普票）+ 价税合计金额 =====
+    internal class InvInfo
+    {
+        public int Type;       // 0 未识别 / 1 普通发票 / 2 专用发票
+        public string Amount;  // 如 "50.00"，未识别为 null
+    }
+
+    // 先读 PDF 文字层（电子发票都有），没有文字层（扫描件/图片 PDF）再走 Windows 自带 OCR
+    internal static InvInfo ExtractInfo(PdfReader r, int p)
+    {
+        string text = null;
+        try { text = iParsing.PdfTextExtractor.GetTextFromPage(r, p); }
+        catch { }
+        InvInfo info = ParseInvoiceText(text);
+        if (info.Type == 0 && info.Amount == null)
+        {
+            string ocr = OcrPageText(r, p);
+            if (!string.IsNullOrEmpty(ocr))
+            {
+                InvInfo o = ParseInvoiceText(ocr);
+                info.Type = o.Type;
+                info.Amount = o.Amount;
+            }
+        }
+        return info;
+    }
+
+    internal static InvInfo ParseInvoiceText(string text)
+    {
+        InvInfo info = new InvInfo();
+        if (string.IsNullOrEmpty(text)) return info;
+        string flat = text.Replace("\r", "").Replace("\n", "").Replace(" ", "").Replace("\t", "");
+        if (flat.IndexOf("专用发票", StringComparison.Ordinal) >= 0) info.Type = 2;
+        else if (flat.IndexOf("普通发票", StringComparison.Ordinal) >= 0) info.Type = 1;
+
+        // 优先取「（小写）」后面的金额
+        Match m = Regex.Match(flat, @"小写[）\)】\]]?[¥￥]?([0-9][0-9,]*(\.[0-9]{1,2})?)");
+        if (m.Success) info.Amount = NormalizeAmount(m.Groups[1].Value);
+        if (info.Amount == null)
+        {
+            // 退而求其次：取所有 ¥ 金额中最大的一个（价税合计通常最大）
+            decimal best = -1m;
+            foreach (Match x in Regex.Matches(flat, @"[¥￥]([0-9][0-9,]*(\.[0-9]{1,2})?)"))
+            {
+                decimal v;
+                if (decimal.TryParse(x.Groups[1].Value.Replace(",", ""), NumberStyles.Number, CultureInfo.InvariantCulture, out v) && v > best)
+                {
+                    best = v;
+                    info.Amount = NormalizeAmount(x.Groups[1].Value);
+                }
+            }
+        }
+        return info;
+    }
+
+    static string NormalizeAmount(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return null;
+        s = s.Replace(",", "").Trim();
+        decimal v;
+        if (!decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out v)) return null;
+        return v.ToString("0.00", CultureInfo.InvariantCulture);
+    }
+
+    // 扫描件回退：取页面里最大的图片，交给 Windows 自带 OCR 引擎（经 PowerShell 调用，零外部依赖）
+    static string OcrPageText(PdfReader r, int p)
+    {
+        try
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) return null;
+            PdfDictionary res = GetPageResources(r, p);
+            if (res == null) return null;
+            PdfDictionary xobjs = res.GetAsDict(PdfName.XOBJECT);
+            if (xobjs == null) return null;
+            PRStream best = null;
+            int bestArea = 0;
+            foreach (PdfName key in xobjs.Keys)
+            {
+                PRStream st = PdfReader.GetPdfObject(xobjs.Get(key)) as PRStream;
+                if (st == null) continue;
+                if (!PdfName.IMAGE.Equals(st.GetAsName(PdfName.SUBTYPE))) continue;
+                PdfNumber wn = st.GetAsNumber(PdfName.WIDTH), hn = st.GetAsNumber(PdfName.HEIGHT);
+                int area = (wn == null ? 0 : wn.IntValue) * (hn == null ? 0 : hn.IntValue);
+                if (area <= bestArea) continue;
+                bestArea = area;
+                best = st;
+            }
+            if (best == null) return null;
+
+            string tmpImg = Path.Combine(Path.GetTempPath(), "invoicemerge_ocr_" + Guid.NewGuid().ToString("N") + ".png");
+            string tmpPs1 = Path.Combine(Path.GetTempPath(), "invoicemerge_ocr.ps1");
+            try
+            {
+                using (System.Drawing.Image img = new iParsing.PdfImageObject(best).GetDrawingImage())
+                {
+                    if (img == null) return null;
+                    img.Save(tmpImg, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                if (!File.Exists(tmpPs1)) File.WriteAllText(tmpPs1, OcrScript, new UTF8Encoding(true));
+                return RunOcrScript(tmpPs1, tmpImg);
+            }
+            finally { try { File.Delete(tmpImg); } catch { } }
+        }
+        catch { return null; }
+    }
+
+    static string RunOcrScript(string ps1, string imgPath)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "powershell.exe";
+            psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + ps1 + "\" \"" + imgPath + "\"";
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.CreateNoWindow = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            using (Process p = Process.Start(psi))
+            {
+                if (p == null) return null;
+                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return null; }
+                if (p.ExitCode != 0) return null;
+                return p.StandardOutput.ReadToEnd();
+            }
+        }
+        catch { return null; }
+    }
+
+    // 调用 Windows.Media.Ocr（Win10/11 自带中文 OCR，需要系统装有中文 OCR 语言包）
+    const string OcrScript =
+        "$ErrorActionPreference = 'Stop'\r\n" +
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" +
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\r\n" +
+        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]\r\n" +
+        "function Await($op, $type) {\r\n" +
+        "  $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))\r\n" +
+        "  $task.Wait(-1) | Out-Null\r\n" +
+        "  $task.Result\r\n" +
+        "}\r\n" +
+        "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null\r\n" +
+        "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null\r\n" +
+        "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null\r\n" +
+        "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($args[0])) ([Windows.Storage.StorageFile])\r\n" +
+        "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])\r\n" +
+        "$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])\r\n" +
+        "$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])\r\n" +
+        "$lang = New-Object Windows.Globalization.Language 'zh-Hans-CN'\r\n" +
+        "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)\r\n" +
+        "if ($engine -eq $null) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }\r\n" +
+        "if ($engine -eq $null) { exit 2 }\r\n" +
+        "$res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])\r\n" +
+        "Write-Output $res.Text\r\n";
 
     // ===== 构建：special=true 专票复制模式 / false 普票配对模式 =====
     internal static byte[] Build(List<string> paths, bool special, ref int invoiceCount, ref int outPages)
